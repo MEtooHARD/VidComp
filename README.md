@@ -1,5 +1,7 @@
 # Compress
 
+> **About the name:** this repository is called VidComp, but the app is called **Compress**. That is the name you will see on the file, the window and the right-click menu.
+
 Right-click a video, audio file or folder in Explorer, choose **Compress**, and get a copy that fits under a size limit.
 
 It is one small `.exe` with no installer and nothing running in the background. The compressing is done by [ffmpeg](https://ffmpeg.org), which you install separately.
@@ -54,3 +56,7 @@ Open Compress and click **Edit presets...**. Names are optional, and the right-c
     Compress.exe --size 8.5 file...            open the window and start
     Compress.exe --quiet --size 8.5 file...    no window, for scripts
     Compress.exe --install | --uninstall       add or remove the menu
+
+## License
+
+[MIT](LICENSE). ffmpeg is a separate project with its own license and is not included.
