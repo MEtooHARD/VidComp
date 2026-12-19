@@ -1,6 +1,15 @@
-# Compress
+# VidComp
 
-> **About the name:** this repository is called VidComp, but the app is called **Compress**. That is the name you will see on the file, the window and the right-click menu.
+Make videos and audio fit under a size limit you choose, such as Discord's. Small apps, no account, nothing uploaded.
+
+| | Download | Use |
+|---|---|---|
+| **Windows** 10 and 11 | [Compress.exe](https://github.com/MEtooHARD/VidComp/releases/latest/download/Compress.exe) | Right-click a file or folder > **Compress** |
+| **Android** 10 and newer | [VidComp.apk](https://github.com/MEtooHARD/VidComp/releases/latest/download/VidComp.apk) | **Share** a video or audio file > **VidComp** |
+
+> **About the names:** the Windows app is called **Compress**. That is the name you will see on the file, the window and the right-click menu. The Android app is called **VidComp** and has [its own page](android/README.md).
+
+# Compress for Windows
 
 Right-click a video, audio file or folder in Explorer, choose **Compress**, and get a copy that fits under a size limit.
 
@@ -60,4 +69,4 @@ Open Compress and click **Edit presets...**. Names are optional, and the right-c
 
 ## License
 
-[MIT](LICENSE). ffmpeg is a separate project with its own license and is not included.
+[MIT](LICENSE). ffmpeg is a separate project with its own license and is not included. The Android app contains [AndroidX Media3](https://github.com/androidx/media) (Apache 2.0).

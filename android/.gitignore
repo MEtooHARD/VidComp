@@ -1,0 +1,9 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+# The signing key belongs outside this folder. Just in case:
+*.keystore
+*.jks
+keystore.properties
+*.apk
