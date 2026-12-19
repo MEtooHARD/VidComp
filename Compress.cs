@@ -326,8 +326,9 @@ static class Ffmpeg
 
 sealed class VideoPlan
 {
-    public double VideoKbps, Scale, Fps;
-    public int AudioKbps, AudioRate, ShortSide, Step;   // AudioRate 0 = keep the original
+    public double VideoKbps, AudioKbps, Scale, Fps;
+    public int AudioRate, ShortSide, Step, LastStep;   // AudioRate 0 = keep the original
+    public bool Opus;                        // for sizes AAC cannot reach. Windows' own player has no sound for Opus in MP4
     public bool Potato, Last;
     public long LowestBytes;   // set when the target is below what is possible: roughly what to expect instead
 
@@ -336,8 +337,8 @@ sealed class VideoPlan
         { 144, 30 }, { 144, 15 }, { 96, 15 }, { 96, 10 }, { 64, 10 }, { 48, 5 } };
 
     // Spend the size budget: take out container and audio, then pick the largest picture the rest can carry.
-    // firstStep skips the larger pictures when those have already turned out too big.
-    public static VideoPlan For(MediaInfo m, long targetBytes, int firstStep)
+    // firstStep skips the larger pictures, and maxAudioKbps the better sound, when those have already turned out too big.
+    public static VideoPlan For(MediaInfo m, long targetBytes, int firstStep, double maxAudioKbps)
     {
         double total = targetBytes * 8 / 1000.0 / m.Duration;
         var plan = new VideoPlan();
@@ -346,8 +347,11 @@ sealed class VideoPlan
         {
             double share = total / tracks;
             plan.AudioKbps = share >= 1500 ? 128 : share >= 700 ? 96 : share >= 350 ? 64 : share >= 150 ? 48
-                : share >= 90 ? 32 : share >= 50 ? 24 : share >= 30 ? 16 : 8;
-            plan.AudioRate = plan.AudioKbps >= 48 ? 0 : plan.AudioKbps == 24 ? 22050 : plan.AudioKbps * 1000;
+                : share >= 90 ? 32 : share >= 50 ? 24 : share >= 30 ? 16 : share >= 12 ? 8
+                : share >= 8 ? 4 : Encoder.MinOpusKbps;
+            plan.AudioKbps = Math.Min(plan.AudioKbps, maxAudioKbps);
+            plan.Opus = plan.AudioKbps < 8;
+            plan.AudioRate = plan.AudioKbps >= 48 || plan.Opus ? 0 : plan.AudioKbps == 24 ? 22050 : (int)plan.AudioKbps * 1000;
         }
 
         int src = Math.Min(m.Width, m.Height);
@@ -362,11 +366,13 @@ sealed class VideoPlan
         for (int i = Math.Min(firstStep, options.Count - 1); i < options.Count; i++)
         {
             plan.Step = i;
-            plan.Last = i == options.Count - 1;
+            plan.LastStep = options.Count - 1;
+            plan.Last = i == plan.LastStep;
             plan.ShortSide = options[i].Key;
             plan.Fps = options[i].Value;
             plan.Scale = (double)plan.ShortSide / src;
-            double audioFrames = tracks * (plan.AudioRate > 0 ? plan.AudioRate : m.SampleRate) / 1024.0;
+            // Fixed-size Opus packets need almost no bookkeeping in the file.
+            double audioFrames = plan.Opus ? tracks : tracks * (plan.AudioRate > 0 ? plan.AudioRate : m.SampleRate) / 1024.0;
             double containerKbps = (plan.Fps * 16 + audioFrames * 8.5) * 8 / 1000;
             plan.VideoKbps = total * 0.985 - containerKbps - plan.AudioKbps * tracks;
             if (plan.Last && plan.VideoKbps < 1)
@@ -442,7 +448,7 @@ sealed class Pass
 static class Encoder
 {
     const string PotatoHint = "potato quality";
-    const double MinOpusKbps = 2.5;   // any lower and Opus writes pure silence
+    public const double MinOpusKbps = 2.5;   // any lower and Opus writes pure silence
 
     public static Outcome Run(Job job, Action<double, string> report, CancellationToken ct)
     {
@@ -489,9 +495,10 @@ static class Encoder
     static void Video(string input, string part, Best best, long target, MediaInfo m, string temp, Action<double, string> report, CancellationToken ct)
     {
         VideoPlan plan;
-        for (int step = 0; ; step = plan.Step + 1)
+        double maxAudio = double.MaxValue;
+        for (int step = 0; ; step = Math.Min(plan.Step + 1, plan.LastStep))
         {
-            plan = VideoPlan.For(m, target, step);
+            plan = VideoPlan.For(m, target, step, maxAudio);
             string hint = plan.LowestBytes > 0 ? "lowest is about " + Mb(plan.LowestBytes) : plan.Potato ? PotatoHint : null;
             string detail = F("{0}p {1:0}fps", plan.ShortSide, plan.Fps) + (plan.Potato ? ", " + PotatoHint : "");
 
@@ -503,7 +510,7 @@ static class Encoder
             string audio = "";
             if (m.Tracks.Count > 0)
             {
-                audio = F(" -map 0:a -c:a aac -b:a {0}k", plan.AudioKbps);
+                audio = " -map 0:a" + F(plan.Opus ? " -c:a libopus -b:a {0:0} -vbr off -frame_duration 60 -strict -2" : " -c:a aac -b:a {0:0}", plan.AudioKbps * 1000);
                 if (plan.AudioRate > 0) audio += F(" -ar {0}", plan.AudioRate);
                 for (int i = 0; i < m.Tracks.Count; i++)
                 {
@@ -549,6 +556,11 @@ static class Encoder
                 kbps = Math.Max(1, (kbps - (size - target) * 8 / 1000.0 / m.Duration) * 0.98);
             }
             if (!plan.Last) continue;
+            if (plan.AudioKbps > MinOpusKbps)   // the picture cannot shrink any more, but the sound can
+            {
+                maxAudio = new[] { 96, 64, 48, 32, 24, 16, 8, 4, MinOpusKbps }.First(a => a < plan.AudioKbps);
+                continue;
+            }
             if (best.Exists) return;
             throw new Exception("Could not compress this video");
         }

@@ -21,6 +21,7 @@ When it finishes, press **Copy** and paste straight into Discord with Ctrl+V.
 - Audio becomes MP3, or Opus (`.ogg`) when the bitrate would drop below 96 kbps.
 - For a folder, every video and audio file directly inside it is compressed to fit the size on its own. Subfolders are not touched.
 - Very small sizes are allowed. The window says "potato quality" when the result will look or sound bad.
+- At the very smallest sizes, the sound in videos switches to Opus, which can get much smaller (and much worse). Browsers play it, but Windows' own player shows those videos without sound.
 - If a size is impossible, the window says from the start roughly how small it can get. You still get that smallest version, named after its real size, like `clip (3.2MB).mp4`.
 - Videos keep all audio tracks and their names. They share the size budget, and Discord only plays the first one. Audio files keep the first track.
 - Metadata is removed from videos (phone clips can contain location).
