@@ -1,4 +1,4 @@
-// Compress - shrink video/audio to fit under a file size, from the Explorer right-click menu.
+// VidComp - shrink, trim and take the sound out of videos, from the Explorer right-click menu.
 // Single file, built with the C# 5 compiler that ships with Windows (see build.cmd).
 
 using System;
@@ -21,12 +21,12 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyTitle("Compress")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyTitle("VidComp")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
 
 static class Program
 {
-    public const string SettingsKey = @"HKEY_CURRENT_USER\Software\CompressTool";
+    public const string SettingsKey = /* its name before VidComp */ @"HKEY_CURRENT_USER\Software\CompressTool";
 
     [DllImport("kernel32.dll")]
     static extern uint SetErrorMode(uint mode);
@@ -36,9 +36,8 @@ static class Program
     {
         SetErrorMode(1);   // a broken ffmpeg reports through our window, not a system popup
 
-        double size = 0;
-        bool quiet = false, trim = false;
-        var paths = new List<string>();
+        bool quiet = false;
+        var request = new Request();
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -47,16 +46,22 @@ static class Program
                 case "--install": return ShellMenu.TryInstall(null) ? 0 : 1;
                 case "--uninstall": ShellMenu.Uninstall(); return 0;
                 case "--quiet": quiet = true; break;
-                case "--trim": trim = true; break;   // opens the trim window for each file
+                case "--trim": request.Trim = true; break;   // opens the trim window for each file
+                case "--extract": request.Extract = true; break;   // only the sound. Without --size it is not made smaller
+                case "--format":
+                    if (++i >= args.Length || !Encoder.Formats.Contains(args[i].ToLowerInvariant())) return 2;
+                    request.Extract = true;
+                    request.Format = args[i].ToLowerInvariant();
+                    break;
                 case "--size":
-                    if (++i >= args.Length || !double.TryParse(args[i], NumberStyles.Float, CultureInfo.InvariantCulture, out size) || size <= 0)
+                    if (++i >= args.Length || !double.TryParse(args[i], NumberStyles.Float, CultureInfo.InvariantCulture, out request.Size) || request.Size <= 0)
                         return 2;
                     break;
-                default: paths.Add(Path.GetFullPath(args[i])); break;
+                default: request.Paths.Add(Path.GetFullPath(args[i])); break;
             }
         }
 
-        if (quiet) return RunQuiet(paths, size);
+        if (quiet) return RunQuiet(request);
         ShellMenu.Repair();
 
         Application.EnableVisualStyles();
@@ -70,21 +75,21 @@ static class Program
             {
                 if (first)
                 {
-                    Application.Run(new MainForm(paths, size, trim));
+                    Application.Run(new MainForm(request));
                     return 0;
                 }
             }
-            if (Handoff.Send(paths, size, trim)) return 0;
+            if (Handoff.Send(request)) return 0;
         }
         return 1;
     }
 
-    // No window: "Compress.exe --quiet --size 20 file..." for scripts. Exit code 1 if anything failed or stayed over the limit.
-    static int RunQuiet(List<string> paths, double size)
+    // No window: "VidComp.exe --quiet --size 20 file..." for scripts. Exit code 1 if anything failed or stayed over the limit.
+    static int RunQuiet(Request request)
     {
-        if (size <= 0 || paths.Count == 0) return 2;
+        if (!request.StartsNow || request.Paths.Count == 0) return 2;
         int exit = 0;
-        foreach (Job job in paths.SelectMany(p => Job.FromPath(p, size)))
+        foreach (Job job in request.Paths.SelectMany(p => Job.FromPath(p, request)))
         {
             try
             {
@@ -104,34 +109,59 @@ static class Program
 
 // ---------------------------------------------------------------- jobs
 
+// What the menu or the command line asks for.
+sealed class Request
+{
+    public List<string> Paths = new List<string>();
+    public double Size;          // 0 = not chosen
+    public bool Trim, Extract;
+    public string Format = "";   // for Extract: one of Encoder.Formats, or "" for automatic
+
+    // Trim... and Custom size... wait for the Start button.
+    public bool StartsNow { get { return Size > 0 || (Extract && !Trim); } }
+}
+
 sealed class Job
 {
     public string Path;
-    public double TargetMb;   // 0 = follow the "Fit under" box until Start is pressed
+    public bool Extract;      // keep only the sound, saved as Format
+    public string Format = "";
+    public bool NoLimit;      // leave the size as it is
+    public double TargetMb;   // without NoLimit
     public bool Queued;       // started, or added by a preset
     public bool FromFolder;
     public bool Finished;
+    public bool Cancelled;    // was stopped. It waits for Start again
     public string Output;
     public ListViewItem Row;
     public double TrimStart, TrimEnd;      // the first and last kept frame, as shown
     public double TrimFrom, TrimLength;    // what ffmpeg is given. TrimLength 0 = the whole file
 
+    public bool IsAudio { get { return ShellMenu.IsAudio(Path); } }
+    // An audio file already is only sound, so without a type to convert to there is nothing to extract.
+    public bool HasWork { get { return (Extract && (Format != "" || !IsAudio)) || !NoLimit || Trimmed; } }
     public bool Trimmed { get { return TrimLength > 0; } }
     public string TrimText { get { return Encoder.Clock(TrimStart) + "\u2013" + Encoder.Clock(TrimEnd); } }
 
-    static readonly Regex OwnOutput = new Regex(@" \(\d+([.,]\d+)?MB\)( \(\d+\))?\.(mp4|mp3|ogg)$", RegexOptions.IgnoreCase);
+    static readonly Regex OwnOutput = new Regex(@" \((\d+([.,]\d+)?MB|audio|trimmed)\)( \(\d+\))?\.(mp4|mp3|m4a|ogg|flac|wav)$", RegexOptions.IgnoreCase);
 
     // A file is one job. A folder is every media file directly inside it, minus files this tool made.
-    public static IEnumerable<Job> FromPath(string path, double size)
+    public static IEnumerable<Job> FromPath(string path, Request request)
     {
         if (!Directory.Exists(path))
-            return new[] { new Job { Path = path, TargetMb = size } };
+            return new[] { From(path, request) };
 
         return Directory.GetFiles(path)
             .Where(f => ShellMenu.Extensions.Contains(System.IO.Path.GetExtension(f).ToLowerInvariant()) && !OwnOutput.IsMatch(f))
             .OrderBy(f => f, StringComparer.CurrentCultureIgnoreCase)
-            .Select(f => new Job { Path = f, TargetMb = size, FromFolder = true })
+            .Select(f => { Job job = From(f, request); job.FromFolder = true; return job; })
             .ToList();
+    }
+
+    static Job From(string path, Request request)
+    {
+        return new Job { Path = path, TargetMb = request.Size, Extract = request.Extract, Format = request.Format,
+            NoLimit = request.StartsNow && request.Size <= 0, Queued = request.StartsNow };
     }
 }
 
@@ -147,12 +177,14 @@ sealed class Outcome
 sealed class AudioTrack
 {
     public int Channels;
-    public string Title;
+    public string Title, Codec;
+    public double Kbps;   // 0 when the file does not say
 }
 
 sealed class MediaInfo
 {
     public double Duration, Fps;
+    public string Verb = "Compressing";   // for the progress text
     public bool HasVideo;
     public int Width, Height, SampleRate;
     public readonly List<AudioTrack> Tracks = new List<AudioTrack>();
@@ -160,7 +192,7 @@ sealed class MediaInfo
     public static MediaInfo Probe(string path, CancellationToken ct)
     {
         string json = Ffmpeg.Run("ffprobe.exe",
-            "-v error -show_entries format=duration:stream=codec_type,width,height,avg_frame_rate,r_frame_rate,channels,sample_rate:stream_tags=title:stream_disposition=attached_pic -of json \"" + path + "\"",
+            "-v error -show_entries format=duration:stream=codec_type,codec_name,bit_rate,width,height,avg_frame_rate,r_frame_rate,channels,sample_rate:stream_tags=title:stream_disposition=attached_pic -of json \"" + path + "\"",
             null, null, ct);
 
         var root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
@@ -187,7 +219,8 @@ sealed class MediaInfo
                 {
                     object tags;
                     string title = s.TryGetValue("tags", out tags) ? Text((Dictionary<string, object>)tags, "title") : "";
-                    info.Tracks.Add(new AudioTrack { Channels = (int)Number(Text(s, "channels")), Title = title });
+                    info.Tracks.Add(new AudioTrack { Channels = (int)Number(Text(s, "channels")), Title = title,
+                        Codec = Text(s, "codec_name"), Kbps = Number(Text(s, "bit_rate")) / 1000 });
                     if (info.Tracks.Count == 1) info.SampleRate = (int)Number(Text(s, "sample_rate"));
                 }
             }
@@ -240,7 +273,7 @@ static class Ffmpeg
     public static string Problem(string folder)
     {
         if (!File.Exists(Path.Combine(folder, "ffprobe.exe")))
-            return "ffprobe.exe is missing from that folder. Compress needs both files. They come together in the bin folder of an ffmpeg download.";
+            return "ffprobe.exe is missing from that folder. VidComp needs both files. They come together in the bin folder of an ffmpeg download.";
         try
         {
             Run(Path.Combine(folder, "ffprobe.exe"), "-version", null, null, CancellationToken.None);
@@ -472,40 +505,61 @@ static class Encoder
     public static Outcome Run(Job job, Action<double, string> report, CancellationToken ct)
     {
         // 1 MB = 1,000,000 bytes: the smaller definition, so the result fits whichever one the site uses.
-        long limit = (long)(job.TargetMb * 1000000), target = limit;   // target: what to aim for, which a trim can lower
+        long limit = job.NoLimit ? long.MaxValue / 8 : (long)(job.TargetMb * 1000000), target = limit;   // target: what to aim for, which a trim can lower
         var file = new FileInfo(job.Path);
         if (!file.Exists) throw new Exception("File not found");
-        if (file.Length <= target && !job.Trimmed) return new Outcome { Message = "Already fits (" + Mb(file.Length) + ")" };
+        if (file.Length <= target && !job.Trimmed && !job.Extract) return new Outcome { Message = "Already fits (" + Mb(file.Length) + ")" };
 
         report(0, "Reading...");
         MediaInfo media = MediaInfo.Probe(job.Path, ct);
         string source = "-i \"" + job.Path + "\"";
+        bool wasVideo = media.HasVideo;
+        if (job.Extract)
+        {
+            if (media.Tracks.Count == 0) throw new Exception("No sound in this file");
+            bool same = job.Format == "" || CopyExtension(media.Tracks[0].Codec, job.Format) == file.Extension.ToLowerInvariant();
+            if (!wasVideo && !job.Trimmed && same && file.Length <= target)
+                return new Outcome { Message = !job.NoLimit ? "Already fits (" + Mb(file.Length) + ")" : job.Format == "" ? "Already an audio file" : "Already " + job.Format.ToUpperInvariant() };
+            media.Verb = wasVideo ? "Extracting" : "Converting";
+            media.HasVideo = false;   // from here on, only the sound counts
+        }
         if (job.Trimmed)
         {
             double length = Math.Min(job.TrimLength, media.Duration - job.TrimFrom);
             if (length <= 0) throw new Exception("The trimmed part is past the end of the file");
             // A short part can have far more room than it needs. Allow some more than the same part of the original had
             // (H.264 needs more for the same look than newer formats), but no more: it would only be a bigger file.
-            target = Math.Min(target, (long)(file.Length * length / media.Duration * (media.HasVideo ? 1.5 : 1.05)));
+            // (Extracted sound has its own maximum, in Audio.)
+            if (!job.Extract) target = Math.Min(target, (long)(file.Length * length / media.Duration * (media.HasVideo ? 1.5 : 1.05)));
             media.Duration = length;
             source = F("-ss {0:0.######} -t {1:0.######} ", job.TrimFrom, length) + source;   // before -i: cuts exactly at the frame
         }
         double audioKbps = target * 8 / 1000.0 / media.Duration * 0.985;
-        string ext = media.HasVideo ? ".mp4" : audioKbps >= 96 ? ".mp3" : ".ogg";
+        string format = media.HasVideo ? "" : job.Extract && job.Format != "" ? job.Format : audioKbps >= 96 ? "mp3" : "opus";
+        string ext = media.HasVideo ? ".mp4" : format == "opus" ? ".ogg" : "." + format;
 
         string name = Path.Combine(file.DirectoryName, Path.GetFileNameWithoutExtension(job.Path));
-        string output = name + F(" ({0:0.##}MB)", job.TargetMb) + ext;
-        if (File.Exists(output) && job.FromFolder) return new Outcome { Message = "Already done" };
+        string label = job.NoLimit ? (job.Extract && wasVideo ? " (audio)" : job.Trimmed ? " (trimmed)" : "") : F(" ({0:0.##}MB)", job.TargetMb);
+        string copyExt = job.Extract || (job.NoLimit && !wasVideo) ? CopyExtension(media.Tracks[0].Codec, job.Format) : null;
+        if (job.FromFolder && (File.Exists(name + label + ext) || (copyExt != null && File.Exists(name + label + copyExt))))
+            return new Outcome { Message = "Already done" };
 
-        string part = output + ".part";
-        var best = new Best(output + ".best.part");
-        string temp = Path.Combine(Path.GetTempPath(), "Compress-" + Guid.NewGuid().ToString("N"));
+        string part = name + label + ext + ".part";
+        var best = new Best(name + label + ext + ".best.part");
+        string temp = Path.Combine(Path.GetTempPath(), "VidComp-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temp);
         try
         {
             if (media.HasVideo) Video(source, part, best, target, media, temp, report, ct);
-            else Audio(source, part, best, target, media, audioKbps, temp, report, ct);
+            else
+            {
+                // Phone clips can contain the location; tags of music files are worth keeping.
+                string tags = wasVideo ? " -map_metadata -1 -map_chapters -1" : "";
+                if (copyExt != null && CopySound(source + " -map 0:a:0" + tags, copyExt, part, best, limit, media, temp, report, ct)) ext = copyExt;
+                else Audio(source, part, best, target, media, audioKbps, format, job.Extract ? MostKbps(media.Tracks[0], format) : double.MaxValue, tags, temp, report, ct);
+            }
 
+            string output = name + label + ext;
             bool over = best.Size > limit;
             if (over) output = name + F(" ({0:0.##}MB)", best.Size / 1e6) + ext;   // named after its real size
             string stem = output.Substring(0, output.Length - ext.Length);
@@ -597,29 +651,67 @@ static class Encoder
         }
     }
 
-    static void Audio(string source, string part, Best best, long target, MediaInfo m, double budget, string temp, Action<double, string> report, CancellationToken ct)
+    // What extracted sound can be saved as. Opus goes in an .ogg file.
+    public static readonly string[] Formats = { "mp3", "m4a", "opus", "wav" };
+
+    // The file type that can hold this sound unchanged, or null when it has to be converted.
+    static string CopyExtension(string codec, string format)
+    {
+        string own = codec == "aac" || codec == "alac" ? "m4a" : codec == "pcm_s16le" || codec == "pcm_s24le" ? "wav"
+            : codec == "mp3" || codec == "opus" || codec == "vorbis" || codec == "flac" ? codec : null;
+        if (own == null || (format != "" && format != own)) return null;
+        return own == "opus" || own == "vorbis" ? ".ogg" : "." + own;
+    }
+
+    // Takes the sound out as it is: fast, and nothing is lost. False when that is too big or not possible.
+    // -copypriorss 0: a trimmed copy would otherwise start at the last keyframe, which can be seconds early.
+    static bool CopySound(string source, string ext, string part, Best best, long limit, MediaInfo m, string temp, Action<double, string> report, CancellationToken ct)
+    {
+        string muxer = ext == ".m4a" ? "ipod -movflags +faststart" : ext == ".wav" ? "wav -rf64 auto" : ext.Substring(1);
+        var pass = new Pass { Report = report, Label = m.Verb, Duration = m.Duration };
+        try { Ffmpeg.Run("ffmpeg.exe", F("-y -nostdin -v error -nostats -progress pipe:1 {0} -c copy -copypriorss 0 -f {1} \"{2}\"", source, muxer, part), temp, pass.At, ct); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) { return false; }   // converting it may still work, or tells what is wrong
+        if (new FileInfo(part).Length > limit) return false;
+        best.Offer(part, "original sound");
+        return true;
+    }
+
+    // Converting cannot add quality, so allow only somewhat more than the original has.
+    static double MostKbps(AudioTrack track, string format)
+    {
+        double most = format == "mp3" ? 320 : format == "opus" ? 192 : 256;
+        return track.Kbps > 0 ? Math.Max(96, Math.Min(most, track.Kbps * 1.5)) : Math.Min(most, 256);
+    }
+
+    // budget: what the size allows, in kbps. most: what is worth using.
+    static void Audio(string source, string part, Best best, long target, MediaInfo m, double budget, string format, double most, string tags, string temp, Action<double, string> report, CancellationToken ct)
     {
         // MP3 plays everywhere; below 96 kbps Opus sounds far better.
-        bool mp3 = budget >= 96;
-        double kbps = mp3 ? budget : (budget - 0.45) * 0.98;
-        string lowest = !mp3 && kbps < MinOpusKbps ? "lowest is about " + Mb((long)((MinOpusKbps + 0.4) * 1000 / 8 * m.Duration)) : null;
+        bool mp3 = format == "mp3", opus = format == "opus", wav = format == "wav";
+        double floor = opus ? MinOpusKbps : 8, extra = opus ? 0.45 : mp3 ? 0 : 1.8;   // extra: the file's own bookkeeping
+        double kbps = Math.Min(most, mp3 ? budget : (budget - extra) * 0.98);
+        string lowest = !wav && kbps < floor ? "lowest is about " + Mb((long)((floor + extra) * 1000 / 8 * m.Duration)) : null;
         double expected = 0;
 
         for (int attempt = 1; attempt <= 5; attempt++)
         {
-            kbps = mp3 ? new[] { 320, 256, 224, 192, 160, 128, 112, 96, 80, 64 }.First(b => b <= kbps || b == 64) : Math.Max(MinOpusKbps, kbps);
+            kbps = mp3 ? new[] { 320, 256, 224, 192, 160, 128, 112, 96, 80, 64, 48, 32, 24, 16, 8 }.First(b => b <= kbps || b == 8) : Math.Max(floor, kbps);
+            int channels = kbps < (opus ? 32 : 64) ? 1 : Math.Min(Math.Max(m.Tracks[0].Channels, 1), 2);
             string codec = mp3
-                ? F("-c:a libmp3lame -b:a {0:0}k -ar {1} -f mp3", kbps, m.SampleRate % 48000 == 0 ? 48000 : 44100)
-                : F("-c:a libopus -b:a {0:0} {1} -f ogg", kbps * 1000, kbps < 12 ? "-vbr off -frame_duration 60" : "-vbr constrained");
-            int channels = kbps < 32 ? 1 : Math.Min(Math.Max(m.Tracks[0].Channels, 1), 2);
-            string potato = kbps < 16 ? PotatoHint : null;
+                ? F("-ac {0} -c:a libmp3lame -b:a {1:0}k -ar {2} -f mp3", channels, kbps, kbps < 32 ? 16000 : m.SampleRate % 48000 == 0 ? 48000 : 44100)
+                : opus ? F("-ac {0} -c:a libopus -b:a {1:0} {2} -f ogg", channels, kbps * 1000, kbps < 12 ? "-vbr off -frame_duration 60" : "-vbr constrained")
+                : wav ? "-c:a pcm_s16le -rf64 auto -f wav"
+                : F("-ac {0} -c:a aac -b:a {1:0}{2} -movflags +faststart -f ipod", channels, kbps * 1000,
+                    kbps >= 48 ? "" : kbps >= 32 ? " -ar 32000" : kbps >= 24 ? " -ar 22050" : kbps >= 16 ? " -ar 16000" : " -ar 8000");
+            string potato = !wav && kbps < (opus ? 16 : 32) ? PotatoHint : null;
 
-            var pass = new Pass { Report = report, Label = attempt == 1 ? "Compressing" : "Adjusting size", Hint = lowest ?? potato, Duration = m.Duration, Expected = expected };
-            Ffmpeg.Run("ffmpeg.exe", F("-y -nostdin -v error -nostats -progress pipe:1 {0} -map 0:a:0 -ac {1} {2} \"{3}\"", source, channels, codec, part), temp, pass.At, ct);
+            var pass = new Pass { Report = report, Label = attempt > 1 ? "Adjusting size" : m.Verb, Hint = lowest ?? potato, Duration = m.Duration, Expected = expected };
+            Ffmpeg.Run("ffmpeg.exe", F("-y -nostdin -v error -nostats -progress pipe:1 {0} -map 0:a:0{1} {2} \"{3}\"", source, tags, codec, part), temp, pass.At, ct);
             expected = pass.Elapsed;
 
-            long size = best.Offer(part, F("{0:0} kbps {1}", kbps, mp3 ? "MP3" : "Opus") + (potato == null ? "" : ", " + potato));
-            if (size <= target || kbps <= MinOpusKbps) return;
+            long size = best.Offer(part, wav ? "WAV" : F("{0:0} kbps {1}", kbps, mp3 ? "MP3" : opus ? "Opus" : "AAC") + (potato == null ? "" : ", " + potato));
+            if (size <= target || kbps <= floor || wav) return;   // WAV has no quality to give up
             kbps = (kbps - (size - target) * 8 / 1000.0 / m.Duration) * 0.97;
         }
     }
@@ -719,7 +811,7 @@ sealed class PresetForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.Controls.Add(new Label { Text = "Type in the empty row to add one. \"Custom size...\" is always there.", AutoSize = true, Margin = new Padding(3, 3, 3, 6) }, 0, 0);
+        layout.Controls.Add(new Label { Text = "Type in the empty row to add one. The other menu items are always there.", AutoSize = true, Margin = new Padding(3, 3, 3, 6) }, 0, 0);
         layout.Controls.Add(grid, 0, 1);
         layout.Controls.Add(buttons, 0, 2);
         Controls.Add(layout);
@@ -764,17 +856,28 @@ sealed class PresetForm : Form
 
 static class ShellMenu
 {
-    public static readonly HashSet<string> Extensions = new HashSet<string> {
+    const int VideoExtensions = 14;   // the first line
+    public static readonly string[] Extensions = {
         ".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".3gp",
         ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aiff", ".aif" };
+
+    public static bool IsAudio(string path) { return Array.IndexOf(Extensions, Path.GetExtension(path).ToLowerInvariant()) >= VideoExtensions; }
 
     const string Classes = @"Software\Classes\";
     const string Shared = "CompressTool.Menu";   // one submenu definition that every file type points to
     const string Verb = "CompressTool";
 
+    const string SharedAudio = "CompressTool.MenuAudio";   // the same without "Extract audio", for audio files
+
     static IEnumerable<string> Parents()
     {
         return Extensions.Select(e => @"SystemFileAssociations\" + e).Concat(new[] { "Directory" }).Select(p => Classes + p + @"\shell\" + Verb);
+    }
+
+    // Version 3 had "Extract audio" beside the menu.
+    static IEnumerable<string> OldParents()
+    {
+        return Extensions.Take(VideoExtensions).Select(e => Classes + @"SystemFileAssociations\" + e + @"\shell\CompressTool.Audio");
     }
 
     public static bool Installed
@@ -811,7 +914,7 @@ static class ShellMenu
         else if (PointsHere && MadeBy < Version) Install(Target);
     }
 
-    const int Version = 2;   // 2: Trim...
+    const int Version = 4;   // 2: Trim..., 3: Extract audio, 4: called VidComp, all in one menu
 
     static int MadeBy
     {
@@ -828,15 +931,15 @@ static class ShellMenu
     {
         if (InTempFolder)
         {
-            MessageBox.Show(owner, "Compress.exe is running from a temporary folder, probably because it was opened from inside a zip.\n\n"
-                + "Move it to a permanent folder, open it there, and add the menu again.", "Compress");
+            MessageBox.Show(owner, "VidComp.exe is running from a temporary folder, probably because it was opened from inside a zip.\n\n"
+                + "Move it to a permanent folder, open it there, and add the menu again.", "VidComp");
             return false;
         }
         Install(Application.ExecutablePath);
         return true;
     }
 
-    // Shows changed presets, without changing which copy of Compress the menu starts.
+    // Shows changed presets, without changing which copy of VidComp the menu starts.
     public static void Refresh()
     {
         string exe = Target;
@@ -846,27 +949,32 @@ static class ShellMenu
     static void Install(string exe)
     {
         Uninstall();
-        AddItem(exe, 0, "Custom size...", "");
-        AddItem(exe, 1, "Trim...", "--trim ");   // not "Cut": Explorer's own Cut is in the same menu
         List<Preset> presets = Preset.Load();
-        for (int i = 0; i < presets.Count; i++)
-            // Windows treats a leading @ as a resource and & as a shortcut key.
-            AddItem(exe, i + 2, presets[i].Label.TrimStart('@').Replace("&", "&&"), "--size " + presets[i].Mb.ToString("0.##", CultureInfo.InvariantCulture) + " ");
+        foreach (string menu in new[] { Shared, SharedAudio })
+        {
+            AddItem(menu, exe, 0, "Open...", "");
+            AddItem(menu, exe, 1, "Trim...", "--trim ");   // not "Cut": Explorer's own Cut is in the same menu
+            if (menu == Shared) AddItem(menu, exe, 2, "Extract audio", "--extract ");
+            for (int i = 0; i < presets.Count; i++)
+                // Windows treats a leading @ as a resource and & as a shortcut key.
+                AddItem(menu, exe, i + 3, presets[i].Label.TrimStart('@').Replace("&", "&&"), "--size " + presets[i].Mb.ToString("0.##", CultureInfo.InvariantCulture) + " ");
+        }
         using (var k = Registry.CurrentUser.CreateSubKey(Classes + Shared)) k.SetValue("Version", Version, RegistryValueKind.DWord);
+        var audio = new HashSet<string>(Parents().Skip(VideoExtensions).Take(Extensions.Length - VideoExtensions));
         foreach (string parent in Parents())
             using (var k = Registry.CurrentUser.CreateSubKey(parent))
             {
-                k.SetValue("MUIVerb", "Compress");
-                k.SetValue("ExtendedSubCommandsKey", Shared);
+                k.SetValue("MUIVerb", "VidComp");
+                k.SetValue("ExtendedSubCommandsKey", audio.Contains(parent) ? SharedAudio : Shared);
                 k.SetValue("Icon", "\"" + exe + "\",0");
                 k.SetValue("MultiSelectModel", "Player");   // the default hides the item above 15 files
             }
         SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
     }
 
-    static void AddItem(string exe, int position, string text, string options)
+    static void AddItem(string menu, string exe, int position, string text, string options)
     {
-        using (var k = Registry.CurrentUser.CreateSubKey(Classes + Shared + @"\shell\" + position.ToString("00")))   // sorted by name
+        using (var k = Registry.CurrentUser.CreateSubKey(Classes + menu + @"\shell\" + position.ToString("00")))   // sorted by name
         {
             k.SetValue("MUIVerb", text);
             k.SetValue("MultiSelectModel", "Player");
@@ -878,7 +986,8 @@ static class ShellMenu
     public static void Uninstall()
     {
         Registry.CurrentUser.DeleteSubKeyTree(Classes + Shared, false);
-        foreach (string parent in Parents())
+        Registry.CurrentUser.DeleteSubKeyTree(Classes + SharedAudio, false);
+        foreach (string parent in Parents().Concat(OldParents()))
         {
             Registry.CurrentUser.DeleteSubKeyTree(parent, false);
             // Tidy up the empty keys above it, leaving anything another program uses.
@@ -900,17 +1009,17 @@ static class ShellMenu
 
 static class Handoff
 {
-    public static readonly string Name = "CompressTool-" + Environment.UserName + "-" + Process.GetCurrentProcess().SessionId;
+    public static readonly string Name = "VidComp-" + Environment.UserName + "-" + Process.GetCurrentProcess().SessionId;
 
-    // Sent as "20\nfile\nfile", or "0 trim\nfile" for the Trim... item.
-    public static bool Send(List<string> paths, double size, bool trim)
+    // Sent as "20\nfile\nfile", with words after the size for the rest: "0 trim\nfile", "0 extract mp3\nfile".
+    public static bool Send(Request r)
     {
         try
         {
             using (var pipe = new NamedPipeClientStream(".", Name, PipeDirection.Out))
             {
                 pipe.Connect(2000);
-                string text = size.ToString(CultureInfo.InvariantCulture) + (trim ? " trim" : "") + "\n" + string.Join("\n", paths);
+                string text = r.Size.ToString(CultureInfo.InvariantCulture) + (r.Trim ? " trim" : "") + (r.Extract ? " extract " + r.Format : "") + "\n" + string.Join("\n", r.Paths);
                 byte[] data = Encoding.UTF8.GetBytes(text);
                 pipe.Write(data, 0, data.Length);
                 pipe.WaitForPipeDrain();
@@ -921,7 +1030,7 @@ static class Handoff
         catch (IOException) { return false; }
     }
 
-    public static void Listen(Action<List<string>, double, bool> received)
+    public static void Listen(Action<Request> received)
     {
         var thread = new Thread(delegate()
         {
@@ -934,7 +1043,8 @@ static class Handoff
                         pipe.WaitForConnection();
                         string[] lines = new StreamReader(pipe, Encoding.UTF8).ReadToEnd().Split('\n');
                         string[] head = lines[0].Split(' ');
-                        received(lines.Skip(1).Where(l => l.Length > 0).ToList(), double.Parse(head[0], CultureInfo.InvariantCulture), head.Contains("trim"));
+                        received(new Request { Paths = lines.Skip(1).Where(l => l.Length > 0).ToList(), Size = double.Parse(head[0], CultureInfo.InvariantCulture),
+                            Trim = head.Contains("trim"), Extract = head.Contains("extract"), Format = Encoder.Formats.FirstOrDefault(f => head.Contains(f)) ?? "" });
                     }
                 }
                 catch (IOException) { }
@@ -949,10 +1059,10 @@ static class Handoff
 
 // ---------------------------------------------------------------- window
 
-// Shows "20" and "8.5" instead of padding every number to the same decimals.
+// Shows "20" and "8.5" instead of padding every number to the same decimals, and nothing for files with different sizes.
 sealed class SizeBox : NumericUpDown
 {
-    public Action<bool> Done;   // for the box inside the list: Enter = true, Esc = false
+    public bool Mixed;
 
     public SizeBox()
     {
@@ -962,18 +1072,80 @@ sealed class SizeBox : NumericUpDown
         Width = 70;
     }
 
-    protected override bool ProcessDialogKey(Keys key)
+    public void Display(double mb, bool mixed)
     {
-        if (Done == null || (key != Keys.Enter && key != Keys.Escape)) return base.ProcessDialogKey(key);
-        Done(key == Keys.Enter);
-        return true;
+        UserEdit = false;   // drop what was being typed for other files
+        Mixed = mixed;
+        Value = Math.Max(Minimum, Math.Min(Maximum, (decimal)mb));
+        UpdateEditText();
     }
+
+    public override void UpButton() { Mixed = false; base.UpButton(); }
+    public override void DownButton() { Mixed = false; base.DownButton(); }
 
     protected override void UpdateEditText()
     {
         base.UpdateEditText();
         ChangingText = true;
-        Text = Value.ToString("0.##");
+        Text = Mixed ? "" : Value.ToString("0.##");
+    }
+}
+
+// Windows fades a drop-down list from its old value to the new one. That looks odd when the value changes because another file was selected.
+sealed class InstantComboBox : ComboBox
+{
+    [DllImport("uxtheme.dll")]
+    static extern int BufferedPaintStopAllAnimations(IntPtr window);
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == 0x000F) BufferedPaintStopAllAnimations(Handle);   // WM_PAINT
+    }
+}
+
+// The dotted line below a control docked to the top. Dragging it changes that control's height.
+sealed class SplitBar : Control
+{
+    const int RoomBelow = 80;
+    readonly Control above;
+    int grabbed;
+    bool dragging;
+
+    public SplitBar(Control above)
+    {
+        this.above = above;
+        SetStyle(ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        SetStyle(ControlStyles.Selectable, false);
+        Dock = DockStyle.Top;
+        Height = 9;
+        Cursor = Cursors.HSplit;
+    }
+
+    void MoveTo(int height)
+    {
+        above.Height = Math.Max(above.MinimumSize.Height, Math.Min(height, Parent.ClientSize.Height - Height - RoomBelow));
+    }
+
+    protected override void OnParentChanged(EventArgs e)
+    {
+        base.OnParentChanged(e);
+        if (Parent != null) Parent.SizeChanged += delegate { if (Parent.ClientSize.Height > 0) MoveTo(above.Height); };   // a smaller window must not hide the list
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); grabbed = e.Y; dragging = e.Button == MouseButtons.Left; }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); dragging = false; }
+    protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); if (!Capture) dragging = false; }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragging) MoveTo(above.Height + e.Y - grabbed);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        for (int i = -2; i <= 2; i++) e.Graphics.FillRectangle(SystemBrushes.ControlDark, Width / 2 + i * 8 - 1, Height / 2 - 1, 3, 3);
     }
 }
 
@@ -981,9 +1153,19 @@ sealed class MainForm : Form
 {
     readonly List<Job> jobs = new List<Job>();
     readonly SizeBox size = new SizeBox();
-    readonly Button start = new Button { Text = "Start", AutoSize = true };
+    readonly CheckBox extract = new CheckBox { Text = "Extract audio", AutoSize = true, AutoCheck = false, Margin = new Padding(6, 3, 3, 0) };
+    readonly CheckBox limit = new CheckBox { Text = "Target size", AutoSize = true, AutoCheck = false, Margin = new Padding(6, 3, 3, 0) };
+    readonly Label filesTitle = new Label { Text = "Files", AutoSize = true, Margin = new Padding(3, 5, 3, 0) };
+    readonly ListBox files = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, SelectionMode = SelectionMode.None, TabStop = false };
+    readonly Label extractHint = new Label { AutoSize = true, ForeColor = SystemColors.GrayText };
+    readonly Label limitHint = new Label { AutoSize = true, ForeColor = SystemColors.GrayText };
+    readonly ComboBox format = new InstantComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 100, Anchor = AnchorStyles.Left };
+    readonly ToolTip tips = new ToolTip();
+    readonly Button start = new Button { Text = "Start", AutoSize = true, Dock = DockStyle.Fill };
+    readonly Button startSelected = new Button { Text = "Start selected", AutoSize = true, Dock = DockStyle.Fill, Enabled = false, MinimumSize = new Size(135, 0) };
+    readonly Button import = new Button { Text = "Import...", AutoSize = true, Anchor = AnchorStyles.Left };
     readonly ListView list = new ListView { View = View.Details, FullRowSelect = true, Dock = DockStyle.Fill, ShowItemToolTips = true, HideSelection = false, HeaderStyle = ColumnHeaderStyle.Nonclickable };
-    readonly ProgressBar bar = new ProgressBar { Dock = DockStyle.Fill, Maximum = 1000 };
+    readonly ProgressBar bar = new ProgressBar { Anchor = AnchorStyles.Left | AnchorStyles.Right, Height = 16, Maximum = 1000, Visible = false };
     readonly Button copy = new Button { Text = "Copy", AutoSize = true, Enabled = false };
     readonly Button show = new Button { Text = "Show in folder", AutoSize = true, Enabled = false };
     readonly Button cancel = new Button { Text = "Close", AutoSize = true };
@@ -991,10 +1173,13 @@ sealed class MainForm : Form
     readonly Button trim = new Button { Text = "Trim...", AutoSize = true, Enabled = false };
     readonly List<Job> toTrim = new List<Job>();   // from the Trim... menu item, waiting for their turn
     Job trimming;                                  // its trim window is open
-    readonly SizeBox editor = new SizeBox { Visible = false };   // placed over a Target cell while it is being changed
-    readonly List<Job> editing = new List<Job>();
-    const int TargetColumn = 2, ResultColumn = 3;
-    double boxMb = 20;   // last valid number in the "Fit under" box, also while typing
+    const int AudioColumn = 3, TargetColumn = 4, ResultColumn = 5;
+    List<Job> shown = new List<Job>();   // the files the options above the list are for
+    bool selectionChanged;               // ShowOptions is about to run
+    bool showing;                        // the options are being filled in, not changed by the user
+    readonly Job next = new Job();       // options for files added later: the last ones chosen here
+    readonly List<Job> held = new List<Job>();   // queued files that were changed a moment ago
+    readonly System.Windows.Forms.Timer hold = new System.Windows.Forms.Timer { Interval = 2000 };
     readonly LinkLabel menuLink = new LinkLabel { AutoSize = true, Anchor = AnchorStyles.Left };
     readonly TableLayoutPanel notice = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, Padding = new Padding(8),
         Margin = new Padding(3, 3, 3, 8), BackColor = SystemColors.Info, ForeColor = SystemColors.InfoText };
@@ -1003,30 +1188,52 @@ sealed class MainForm : Form
     CancellationTokenSource running;   // null when idle
     Job current;
 
-    public MainForm(List<string> paths, double presetMb, bool trimFirst)
+    public MainForm(Request request)
     {
-        Text = "Compress";
+        Text = "VidComp";
         Icon = new Icon(typeof(Program).Assembly.GetManifestResourceStream("app.ico"));
         Font = SystemFonts.MessageBoxFont;
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(820, ready ? 280 : 450);
-        MinimumSize = new Size(660, 240);
+        ClientSize = new Size(820, ready ? 380 : 550);
+        MinimumSize = new Size(790, 360);
         StartPosition = FormStartPosition.CenterScreen;
         AllowDrop = true;
 
-        list.Columns.Add("File", 240);
+        list.Columns.Add("File", 220);
+        list.Columns.Add("Format", 105);
         list.Columns.Add("Size", 90, HorizontalAlignment.Right);
+        list.Columns.Add("Audio as", 85);
         list.Columns.Add("Target", 80, HorizontalAlignment.Right);
-        list.Columns.Add("Result", 330);
+        list.Columns.Add("Result", 280);
         // Fit after the resize is done; doing it during the resize leaves a stray scrollbar behind.
         list.ClientSizeChanged += delegate { if (IsHandleCreated) BeginInvoke((Action)FitColumns); };
 
-        var top = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false };
-        top.Controls.Add(new Label { Text = "Fit under", AutoSize = true, Anchor = AnchorStyles.Left });
-        top.Controls.Add(size);
-        top.Controls.Add(new Label { Text = "MB", AutoSize = true, Anchor = AnchorStyles.Left });
-        top.Controls.Add(start);
+        // Left to right in the order things happen: files, sound, size, start.
+        var top = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 2, Margin = Padding.Empty };
+        top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
+        top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32));
+        top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
+        top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        top.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        top.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        top.Controls.Add(filesTitle, 0, 0);
+        top.Controls.Add(extract, 1, 0);
+        top.Controls.Add(limit, 2, 0);
+        top.Controls.Add(files, 0, 1);
+        top.Controls.Add(Box(extractHint, new Label { Text = "Save as", AutoSize = true, Anchor = AnchorStyles.Left }, format), 1, 1);
+        top.Controls.Add(Box(limitHint, size, new Label { Text = "MB", AutoSize = true, Anchor = AnchorStyles.Left }), 2, 1);
+        var starts = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Size = new Size(10, 10), AutoSize = true, Anchor = AnchorStyles.None, Margin = new Padding(9, 0, 0, 0) };
+        starts.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        starts.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        starts.Controls.Add(startSelected, 0, 0);
+        starts.Controls.Add(start, 0, 1);
+        top.Controls.Add(starts, 3, 1);
+        format.Items.AddRange(new object[] { "Automatic", "MP3", "M4A", "Opus", "WAV" });   // in the order of Encoder.Formats
+        format.SelectedIndex = 0;
+        tips.SetToolTip(extract, "Videos: keep only the sound. Audio files: change the file type");
+        tips.SetToolTip(limit, "Make the selected files fit under a size");
+        tips.SetToolTip(format, "Automatic keeps the original sound when it fits, and makes an MP3 or Opus file when it does not.");
 
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.RightToLeft };
         buttons.Controls.Add(cancel);
@@ -1041,6 +1248,7 @@ sealed class MainForm : Form
         var presetLink = new LinkLabel { Text = "Edit presets...", AutoSize = true, Anchor = AnchorStyles.Left };
         presetLink.LinkClicked += delegate { EditPresets(); };
         var links = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty, Anchor = AnchorStyles.Left };
+        links.Controls.Add(import);
         links.Controls.Add(presetLink);
         links.Controls.Add(menuLink);
         bottom.Controls.Add(links, 0, 0);
@@ -1049,20 +1257,26 @@ sealed class MainForm : Form
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(8) };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.Controls.Add(top, 0, 0);
-        layout.Controls.Add(notice, 0, 1);
-        layout.Controls.Add(list, 0, 2);
-        layout.Controls.Add(bar, 0, 3);
-        layout.Controls.Add(bottom, 0, 4);
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        // Dragging the line between them shows more selected files, or more of the list.
+        var split = new Panel { Dock = DockStyle.Fill, Margin = new Padding(3, 0, 3, 3) };
+        top.Dock = DockStyle.Top;
+        top.Height = 118;
+        top.MinimumSize = new Size(0, 114);
+        split.Controls.Add(list);   // the last one added is docked first
+        split.Controls.Add(new SplitBar(top));
+        split.Controls.Add(top);
+        layout.Controls.Add(notice, 0, 0);
+        layout.Controls.Add(split, 0, 1);
+        layout.Controls.Add(bar, 0, 2);
+        layout.Controls.Add(bottom, 0, 3);
         Controls.Add(layout);
 
         if (ready) notice.Visible = false; else AskForFfmpeg();
 
-        menuLink.Visible = paths.Count == 0;   // only when opened directly, not from the menu itself
+        menuLink.Visible = request.Paths.Count == 0;   // only when opened directly, not from the menu itself
         UpdateMenuLink();
         menuLink.LinkClicked += delegate
         {
@@ -1071,19 +1285,28 @@ sealed class MainForm : Form
         };
 
         SetUpList();
+        extract.Click += delegate { bool on = extract.CheckState != CheckState.Checked; Change(delegate(Job j) { j.Extract = on; if (!on) j.Format = ""; }); };
+        limit.Click += delegate { bool on = limit.CheckState != CheckState.Checked; Change(delegate(Job j) { j.NoLimit = !on; if (j.TargetMb <= 0) j.TargetMb = next.TargetMb; }); };
+        format.SelectedIndexChanged += delegate
+        {
+            if (!showing && format.SelectedIndex >= 0) Change(delegate(Job j) { j.Format = SelectedFormat; });
+        };
         size.TextChanged += delegate
         {
             decimal mb;
-            if (!decimal.TryParse(size.Text, out mb) || mb < size.Minimum || mb > size.Maximum) return;
-            boxMb = (double)mb;
-            ShowRows();
+            if (showing || !decimal.TryParse(size.Text, out mb) || mb < size.Minimum || mb > size.Maximum) return;
+            size.Mixed = false;
+            Change(delegate(Job j) { j.TargetMb = (double)mb; });
         };
-        start.Click += delegate { Start(); };
+        hold.Tick += delegate { hold.Stop(); held.Clear(); RunNext(); };
+        start.Click += delegate { Start(Startable()); };
+        startSelected.Click += delegate { Start(StartableSelected()); };
+        import.Click += delegate { Import(); };
         copy.Click += delegate { CopyOutputs(); };
         show.Click += delegate { ShowInFolder(); };
         cancel.Click += delegate { if (running == null) Close(); else if (ConfirmStop()) Stop(); };
         DragEnter += delegate(object o, DragEventArgs e) { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
-        DragDrop += delegate(object o, DragEventArgs e) { Add((string[])e.Data.GetData(DataFormats.FileDrop), 0, false); };
+        DragDrop += delegate(object o, DragEventArgs e) { Add(new Request { Paths = ((string[])e.Data.GetData(DataFormats.FileDrop)).ToList() }); };
         FormClosing += delegate(object o, FormClosingEventArgs e)
         {
             // Never hold up a Windows shutdown with a question.
@@ -1094,15 +1317,15 @@ sealed class MainForm : Form
         AcceptButton = start;
         Shown += delegate
         {
-            size.Value = Math.Max(size.Minimum, Math.Min(size.Maximum, presetMb > 0 ? (decimal)presetMb : LastSize));
+            next.TargetMb = request.Size > 0 ? request.Size : (double)LastSize;
+            Add(request);
             size.Select(0, 20);   // ready to type a number and press Enter
             size.Focus();
-            Add(paths, presetMb, trimFirst);
-            Handoff.Listen(delegate(List<string> more, double mb, bool trimMore)
+            Handoff.Listen(delegate(Request more)
             {
                 BeginInvoke((Action)delegate
                 {
-                    Add(more, mb, trimMore);
+                    Add(more);
                     if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                     Activate();
                 });
@@ -1116,7 +1339,6 @@ sealed class MainForm : Form
     {
         var menu = new ContextMenuStrip();
         ToolStripItem trimItem = menu.Items.Add("Trim...", null, delegate { TrimSelected(); });
-        menu.Items.Add("Change target size...", null, delegate { EditTargets(); });
         menu.Items.Add("Remove from list", null, delegate { RemoveSelected(); });
         menu.Opening += delegate(object o, CancelEventArgs e)
         {
@@ -1127,36 +1349,39 @@ sealed class MainForm : Form
 
         remove.Click += delegate { RemoveSelected(); };
         trim.Click += delegate { TrimSelected(); };
-        list.SelectedIndexChanged += delegate { remove.Enabled = SelectedWaiting().Count > 0; trim.Enabled = CanTrim; };
-        list.MouseDoubleClick += delegate(object o, MouseEventArgs e) { if (!IsEditableTarget(e.Location)) TrimSelected(); };
+        // Selecting another file first reports that nothing is selected. Wait for the end result, or everything blinks.
+        list.SelectedIndexChanged += delegate
+        {
+            if (selectionChanged || !IsHandleCreated) return;
+            selectionChanged = true;
+            BeginInvoke((Action)delegate { selectionChanged = false; ShowOptions(); });
+        };
+        list.MouseDoubleClick += delegate { TrimSelected(); };
         list.KeyDown += delegate(object o, KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Delete) RemoveSelected();
-            else if (e.KeyCode == Keys.F2) EditTargets();
+            else if (e.KeyCode == Keys.A && e.Control)
+            {
+                e.SuppressKeyPress = true;
+                foreach (ListViewItem row in list.Items) row.Selected = true;
+            }
         };
-        list.MouseClick += delegate(object o, MouseEventArgs e)
-        {
-            if (e.Button == MouseButtons.Left && ModifierKeys == Keys.None && IsEditableTarget(e.Location)) BeginInvoke((Action)EditTargets);
-        };
-        list.MouseMove += delegate(object o, MouseEventArgs e) { list.Cursor = IsEditableTarget(e.Location) ? Cursors.Hand : Cursors.Default; };
+    }
 
-        list.Controls.Add(editor);
-        editor.Done = EndEdit;
-        editor.Leave += delegate { EndEdit(true); };
-        list.ColumnWidthChanging += delegate { EndEdit(true); };
-        Deactivate += delegate { EndEdit(true); };   // a forgotten open box must not hold up the queue
+    // A bordered box with a row of controls and a hint below it.
+    static Panel Box(Label hint, params Control[] controls)
+    {
+        var line = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+        line.Controls.AddRange(controls);
+        var box = new FlowLayoutPanel { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(6) };
+        box.Controls.Add(line);
+        box.Controls.Add(hint);
+        return box;
     }
 
     bool IsWaiting(Job job) { return !job.Finished && !(running != null && job == current); }
 
     List<Job> SelectedWaiting() { return jobs.Where(j => j.Row.Selected && IsWaiting(j)).ToList(); }
-
-    bool IsEditableTarget(Point point)
-    {
-        ListViewHitTestInfo hit = list.HitTest(point);
-        return hit.Item != null && hit.SubItem != null && hit.Item.SubItems.IndexOf(hit.SubItem) == TargetColumn
-            && jobs.Any(j => j.Row == hit.Item && IsWaiting(j));
-    }
 
     void RemoveSelected()
     {
@@ -1169,51 +1394,101 @@ sealed class MainForm : Form
         UpdateButtons();
     }
 
-    // Opens a size box over the Target cell. It applies to every selected file that is still waiting.
-    void EditTargets()
+    // Applies one option to every selected file.
+    void Change(Action<Job> change)
     {
-        List<Job> selected = SelectedWaiting();
-        if (selected.Count == 0 || editing.Count > 0) return;
-        editing.AddRange(selected);
-
-        Job first = selected.FirstOrDefault(j => j.Row.Focused) ?? selected[0];
-        first.Row.EnsureVisible();
-        Rectangle cell = first.Row.SubItems[TargetColumn].Bounds;
-        editor.Value = (decimal)Target(first);
-        editor.SetBounds(cell.Left, cell.Top + (cell.Height - editor.Height) / 2, cell.Width, editor.Height);
-        editor.Visible = true;
-        editor.Select(0, 20);
-        editor.Focus();
-    }
-
-    void EndEdit(bool save)
-    {
-        if (editing.Count == 0) return;
-        List<Job> changed = editing.ToList();
-        double mb = (double)editor.Value;
-        editing.Clear();   // first, because hiding the box makes it lose focus and calls this again
-        if (save)
-            foreach (Job job in changed.Where(j => Target(j) != mb)) job.TargetMb = mb;
-        if (editor.ContainsFocus) list.Focus();
-        editor.Visible = false;
-        RunNext();   // a file does not start while its target is being changed
+        foreach (Job job in shown)
+        {
+            change(job);
+            if (!job.HasWork) job.Queued = false;
+            else if (job.Queued && !held.Contains(job)) held.Add(job);
+        }
+        if (shown.Count > 0)
+        {
+            next.Extract = shown[0].Extract;
+            next.Format = shown[0].Format;
+            next.NoLimit = shown[0].NoLimit;
+            next.TargetMb = shown[0].TargetMb;
+        }
+        if (held.Count > 0) { hold.Stop(); hold.Start(); }   // a queued file must not start halfway through typing
         UpdateButtons();
     }
 
-    double Target(Job job) { return job.TargetMb > 0 ? job.TargetMb : boxMb; }
+    // Shows the options of the selected files above the list. Where they differ, the option is left open.
+    void ShowOptions()
+    {
+        List<Job> selected = SelectedWaiting();
+        bool any = selected.Count > 0, waiting = jobs.Any(IsWaiting);
+        Job first = selected.FirstOrDefault() ?? next;
+        showing = true;
+        if (!selected.SequenceEqual(shown) || files.Items.Count == 0)
+        {
+            shown = selected;
+            files.BeginUpdate();
+            files.Items.Clear();
+            if (any) files.Items.AddRange(selected.Select(j => (object)Path.GetFileName(j.Path)).ToArray());
+            else files.Items.Add("");
+            files.EndUpdate();
+            // Not on every change: that would disturb a number being typed.
+            size.Display(first.TargetMb > 0 ? first.TargetMb : next.TargetMb, selected.Any(j => j.TargetMb != first.TargetMb));
+        }
+        if (!any) files.Items[0] = waiting ? "Click files in the list below" : jobs.Count == 0 ? "Import files, or drop them here" : "";
+        filesTitle.Text = selected.Count > 1 ? "Files (" + selected.Count + " selected)" : "Files";
+        extract.CheckState = State(selected.Select(j => j.Extract), first.Extract);
+        limit.CheckState = State(selected.Select(j => !j.NoLimit), !first.NoLimit);
+        format.SelectedIndex = selected.Any(j => j.Format != first.Format) ? -1 : Array.IndexOf(Encoder.Formats, first.Format) + 1;
+        showing = false;
+
+        extract.Enabled = limit.Enabled = files.Enabled = any;
+        format.Enabled = any && extract.CheckState == CheckState.Checked;
+        size.Enabled = any && limit.CheckState == CheckState.Checked;
+        int audio = selected.Count(j => j.IsAudio);
+        extract.Text = audio == 0 ? "Extract audio" : audio == selected.Count ? "Convert audio" : "Extract or convert audio";
+        extractHint.Text = Hint(extract.CheckState, first.Format != "" ? "" : audio > 0 && audio == selected.Count ? "Choose a type"
+            : first.NoLimit ? "The original sound" : "The original sound if it fits");
+        limitHint.Text = Hint(limit.CheckState, "");
+        remove.Enabled = any;
+        int chosen = StartableSelected().Count;
+        startSelected.Enabled = chosen > 0 && ready;
+        startSelected.Text = chosen > 1 ? "Start selected (" + chosen + ")" : "Start selected";
+        trim.Enabled = CanTrim;
+    }
+
+    static CheckState State(IEnumerable<bool> values, bool first)
+    {
+        return values.Any(v => v != first) ? CheckState.Indeterminate : first ? CheckState.Checked : CheckState.Unchecked;
+    }
+
+    static string Hint(CheckState state, string on)
+    {
+        return state == CheckState.Checked ? on : state == CheckState.Unchecked ? "As is" : "Differs per file";
+    }
+
+    string SelectedFormat { get { return format.SelectedIndex > 0 ? Encoder.Formats[format.SelectedIndex - 1] : ""; } }
 
     void ShowRows()
     {
         foreach (Job job in jobs)
         {
-            bool waiting = IsWaiting(job);
-            ListViewItem.ListViewSubItem cell = job.Row.SubItems[TargetColumn];
-            string text = Target(job).ToString("0.##") + " MB";
-            Color color = waiting ? SystemColors.HotTrack : list.ForeColor;   // link colour while it can be changed
-            if (cell.Text != text) cell.Text = text;
-            if (cell.ForeColor != color) cell.ForeColor = color;
-            if (waiting) SetResult(job, (job.Queued ? "Waiting" : "Press Start") + (job.Trimmed ? ", keeping " + job.TrimText : ""));
+            SetCell(job, AudioColumn, job.Extract ? FormatName(job.Format) : "");
+            SetCell(job, TargetColumn, job.NoLimit ? "As is" : job.TargetMb.ToString("0.##") + " MB");
+            if (IsWaiting(job))
+                SetResult(job, !job.HasWork ? "Nothing to do yet" : (job.Queued ? "Waiting" : job.Cancelled ? "Cancelled, press Start to try again" : "Press Start") + (job.Trimmed ? ", keeping " + job.TrimText : ""));
         }
+    }
+
+    // "MP4 video". The name is often too long to show its ending.
+    static string FileType(Job job)
+    {
+        string ending = Path.GetExtension(job.Path).TrimStart('.');
+        return ending.ToUpperInvariant() + (!ShellMenu.Extensions.Contains("." + ending.ToLowerInvariant()) ? "" : job.IsAudio ? " audio" : " video");
+    }
+
+    string FormatName(string type) { return (string)format.Items[Array.IndexOf(Encoder.Formats, type) + 1]; }
+
+    static void SetCell(Job job, int column, string text)
+    {
+        if (job.Row.SubItems[column].Text != text) job.Row.SubItems[column].Text = text;
     }
 
     // Explains how to install ffmpeg, then starts by itself as soon as it is there.
@@ -1237,7 +1512,7 @@ sealed class MainForm : Form
         manual.LinkArea = new LinkArea(manual.Text.IndexOf(site), site.Length);
         manual.LinkClicked += delegate { Process.Start("https://ffmpeg.org/download.html#build-windows"); };
 
-        notice.Controls.Add(new Label { Text = "Compress needs ffmpeg, but could not find it on this PC.", AutoSize = true, Font = new Font(Font, FontStyle.Bold) });
+        notice.Controls.Add(new Label { Text = "VidComp needs ffmpeg, but could not find it on this PC.", AutoSize = true, Font = new Font(Font, FontStyle.Bold) });
         notice.Controls.Add(have);
         notice.Controls.Add(new Label { Text = "If not, open Command Prompt, paste this line and press Enter:", AutoSize = true, Margin = new Padding(3, 6, 3, 0) });
         notice.Controls.Add(line);
@@ -1275,9 +1550,17 @@ sealed class MainForm : Form
     // Result takes whatever width the other columns leave.
     void FitColumns()
     {
-        int others = list.Columns[0].Width + list.Columns[1].Width + list.Columns[TargetColumn].Width;
+        int others = list.Columns.Cast<ColumnHeader>().Where(c => c.Index != ResultColumn).Sum(c => c.Width);
         int width = Math.Max(80, list.ClientSize.Width - others);
         if (list.Columns[ResultColumn].Width != width) list.Columns[ResultColumn].Width = width;
+    }
+
+    void Import()
+    {
+        string types = string.Join(";", ShellMenu.Extensions.Select(e => "*" + e));
+        using (var dialog = new OpenFileDialog { Title = "Import files", Multiselect = true, Filter = "Video and audio files|" + types + "|All files|*.*",
+            InitialDirectory = jobs.Count > 0 ? Path.GetDirectoryName(jobs[jobs.Count - 1].Path) : "" })
+            if (dialog.ShowDialog(this) == DialogResult.OK) Add(new Request { Paths = dialog.FileNames.ToList() });
     }
 
     void EditPresets()
@@ -1296,14 +1579,14 @@ sealed class MainForm : Form
             : ShellMenu.PointsHere ? "Remove from right-click menu" : "Update right-click menu";   // it starts another copy
     }
 
-    // mb > 0 comes from a preset and starts right away; 0 waits for the Start button.
-    // With trim, each file (not the files of a folder) opens the trim window in turn.
-    void Add(IEnumerable<string> paths, double mb, bool trim)
+    // Presets and "Extract audio" start right away; the rest waits for the Start button.
+    // With Trim, each file (not the files of a folder) opens the trim window in turn.
+    void Add(Request request)
     {
-        foreach (string path in paths)
+        foreach (string path in request.Paths)
         {
             List<Job> found;
-            try { found = Job.FromPath(path, mb).ToList(); }
+            try { found = Job.FromPath(path, request).ToList(); }
             catch (Exception e) { MessageBox.Show(this, e.Message, Text); continue; }
             if (found.Count == 0) MessageBox.Show(this, "No video or audio files directly inside\n" + path, Text);
 
@@ -1311,15 +1594,22 @@ sealed class MainForm : Form
             {
                 string length = "";
                 try { length = Encoder.Mb(new FileInfo(job.Path).Length); } catch { }
-                job.Row = new ListViewItem(new[] { Path.GetFileName(job.Path), length, "", "" }) { ToolTipText = job.Path, UseItemStyleForSubItems = false };
-                job.Queued = mb > 0;
+                job.Row = new ListViewItem(new[] { Path.GetFileName(job.Path), FileType(job), length, "", "", "" }) { ToolTipText = job.Path };
+                if (!request.StartsNow)
+                {
+                    job.Extract = request.Extract || next.Extract;
+                    job.Format = request.Extract ? request.Format : next.Format;
+                    job.NoLimit = next.NoLimit;
+                    job.TargetMb = next.TargetMb;
+                }
                 list.Items.Add(job.Row);
                 jobs.Add(job);
-                if (trim && !job.FromFolder) toTrim.Add(job);
+                if (!request.StartsNow) job.Row.Selected = true;   // so that the options apply to everything just added
+                if (request.Trim && !job.FromFolder) toTrim.Add(job);
             }
         }
         FitColumns();   // a long list gains a vertical scrollbar
-        if (mb > 0) RunNext();
+        if (request.StartsNow) RunNext();
         UpdateButtons();
         if (toTrim.Count > 0) BeginInvoke((Action)TrimNext);   // after the window has appeared
     }
@@ -1344,7 +1634,6 @@ sealed class MainForm : Form
 
     void Trim(Job job)
     {
-        EndEdit(true);
         trimming = job;   // keeps it from starting meanwhile
         UpdateButtons();
         using (var form = new TrimForm(job, Font))
@@ -1376,23 +1665,24 @@ sealed class MainForm : Form
         set { Registry.SetValue(Program.SettingsKey, "LastSize", value.ToString(CultureInfo.InvariantCulture)); }
     }
 
-    void Start()
+    void Start(List<Job> chosen)
     {
-        LastSize = size.Value;
-        boxMb = (double)size.Value;
-        foreach (Job job in jobs.Where(j => !j.Finished && !j.Queued))
-        {
-            job.TargetMb = Target(job);
-            job.Queued = true;
-        }
+        Job sized = chosen.FirstOrDefault(j => !j.NoLimit);
+        if (sized != null) LastSize = (decimal)sized.TargetMb;
+        foreach (Job job in chosen) { job.Queued = true; job.Cancelled = false; }
+        held.Clear();
         RunNext();
         UpdateButtons();
     }
 
+    List<Job> Startable() { return jobs.Where(j => !j.Finished && !j.Queued && j.HasWork).ToList(); }
+
+    List<Job> StartableSelected() { return Startable().Where(j => j.Row.Selected).ToList(); }
+
     void RunNext()
     {
         if (running != null || !ready) return;
-        Job job = jobs.FirstOrDefault(j => j.Queued && !j.Finished && !editing.Contains(j) && j != trimming);
+        Job job = jobs.FirstOrDefault(j => j.Queued && !j.Finished && !held.Contains(j) && j != trimming);
         if (job == null) return;
 
         current = job;
@@ -1421,8 +1711,8 @@ sealed class MainForm : Form
     bool ConfirmStop()
     {
         int waiting = jobs.Count(j => j.Queued && !j.Finished && j != current);
-        string text = "Stop compressing " + Path.GetFileName(current.Path) + "?\n\nIt is " + bar.Value / 10 + "% done, and that progress will be lost."
-            + (waiting == 0 ? "" : waiting == 1 ? "\nThe file still waiting will be cancelled too." : "\nThe " + waiting + " files still waiting will be cancelled too.");
+        string text = (!current.Extract ? "Stop compressing " : current.IsAudio ? "Stop converting " : "Stop extracting the audio from ") + Path.GetFileName(current.Path) + "?\n\nIt is " + bar.Value / 10 + "% done, and that progress will be lost."
+            + (waiting == 0 ? "" : waiting == 1 ? "\nThe file still waiting will not start." : "\nThe " + waiting + " files still waiting will not start.");
         return MessageBox.Show(this, text, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
     }
 
@@ -1433,11 +1723,16 @@ sealed class MainForm : Form
 
     void Finish(Job job, string message, bool cancelled)
     {
-        job.Finished = true;
+        job.Finished = !cancelled || job.Output != null;   // it can finish while being stopped
         SetResult(job, message);
-        if (cancelled)
-            foreach (Job other in jobs.Where(j => j.Queued && !j.Finished)) { other.Finished = true; SetResult(other, "Cancelled"); }
         running = null;
+        if (cancelled)
+        {
+            // Back to how they were before Start, and selected, so they can be changed and started again.
+            foreach (Job other in jobs.Where(j => j.Queued && !j.Finished)) { other.Queued = false; other.Cancelled = true; }
+            if (SelectedWaiting().Count == 0)
+                foreach (Job other in jobs.Where(j => j.Cancelled && !j.Finished)) other.Row.Selected = true;
+        }
         bar.Value = 0;
         copy.Text = "Copy";
         RunNext();
@@ -1447,7 +1742,7 @@ sealed class MainForm : Form
 
     void SetResult(Job job, string text)
     {
-        if (job.Row.SubItems[ResultColumn].Text != text) job.Row.SubItems[ResultColumn].Text = text;
+        SetCell(job, ResultColumn, text);
         job.Row.ToolTipText = job.Path + "\n" + text;
     }
 
@@ -1459,14 +1754,14 @@ sealed class MainForm : Form
     void UpdateButtons()
     {
         ShowRows();
-        remove.Enabled = SelectedWaiting().Count > 0;
-        trim.Enabled = CanTrim;
-        bool unstarted = jobs.Any(j => !j.Finished && !j.Queued);
-        size.Enabled = unstarted || jobs.Count == 0;
-        start.Enabled = size.Enabled && ready;
+        ShowOptions();
+        int startable = Startable().Count;
+        start.Enabled = startable > 0 && ready;
+        start.Text = startable > 1 ? "Start all (" + startable + ")" : "Start all";
+        bar.Visible = running != null;
         copy.Enabled = show.Enabled = running == null && Outputs().Count > 0;
         cancel.Text = running != null ? "Cancel" : "Close";
-        if (unstarted) AcceptButton = start;
+        if (startable > 0) AcceptButton = start;
     }
 
     List<string> Outputs()
