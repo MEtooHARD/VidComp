@@ -16,8 +16,8 @@ android {
         applicationId = "io.github.metoohard.vidcomp"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.2"
     }
     signingConfigs {
         if (signing.isNotEmpty()) create("release") {

@@ -5,7 +5,7 @@ import kotlin.math.min
 import kotlin.math.pow
 
 /** What has to be known about a file to choose settings for it. */
-class Media(
+data class Media(
     val seconds: Double, val width: Int, val height: Int, val fps: Double,
     val hasVideo: Boolean, val hasAudio: Boolean, val channels: Int, val sampleRate: Int, val hdr: Boolean,
 ) {

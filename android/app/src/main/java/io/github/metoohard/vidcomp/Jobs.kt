@@ -1,6 +1,7 @@
 package io.github.metoohard.vidcomp
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -9,12 +10,23 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 
-class Source(val uri: Uri, val name: String, val size: Long)
+class Source(val uri: Uri, val name: String, val size: Long) {
+    var cut: Cut? = null
+}
+
+/**
+ * The part of a file to keep. [start] and [end] are the first and last kept frames, as shown, [kept] how long that is.
+ * Media3 is given [fromUs] to [toUs], half a frame wider, so rounding can never pick a neighbouring frame;
+ * [seconds] is how long that is.
+ */
+class Cut(val start: Double, val end: Double, val kept: Double, val fromUs: Long, val toUs: Long, val seconds: Double) {
+    val text get() = "Keeping ${clock(start)} to ${clock(end)}, ${clock(kept)} long"
+}
 
 enum class State { WAITING, RUNNING, DONE, STOPPED }
 
 /** One file to compress, and afterwards its result. Each has its own folder inside the app. */
-class Job(val name: String, val size: Long, val uri: Uri?, val targetMb: Double, val folder: File) {
+class Job(val name: String, val size: Long, val uri: Uri?, val targetMb: Double, val folder: File, val cut: Cut? = null) {
     @Volatile var state = State.WAITING
     @Volatile var text = "Waiting"
     @Volatile var percent = 0
@@ -22,6 +34,7 @@ class Job(val name: String, val size: Long, val uri: Uri?, val targetMb: Double,
     @Volatile var file: File? = null
     @Volatile var mime = "video/mp4"
     @Volatile var saved = false
+    var picture: Bitmap? = null   // for the list
 
     /** Remembers a finished result, so it is still there if Android closes the app. */
     fun remember() {
@@ -72,7 +85,7 @@ object Jobs {
     /** Newest on top. Files that were stopped or failed make room. */
     @Synchronized fun add(sources: List<Source>, mb: Double) {
         jobs.filter { it.state == State.STOPPED }.forEach { remove(it) }
-        jobs.addAll(0, sources.map { Job(it.name, it.size, it.uri, mb, File(root, UUID.randomUUID().toString())) })
+        jobs.addAll(0, sources.map { Job(it.name, it.size, it.uri, mb, File(root, UUID.randomUUID().toString()), it.cut) })
     }
 
     @Synchronized fun remove(job: Job) {
@@ -108,5 +121,13 @@ class Preset(val name: String, val mb: Double) {
 
 /** 20.0 becomes 20, 8.50 becomes 8.5. */
 fun plain(x: Double): String = String.format(Locale.ROOT, "%.2f", x).trimEnd('0').trimEnd('.')
+
+/** 75.4 becomes 1:15.40. */
+fun clock(seconds: Double): String {
+    val hundredths = Math.round(maxOf(0.0, seconds) * 100)
+    val s = hundredths / 100
+    val rest = String.format(Locale.ROOT, "%02d.%02d", s % 60, hundredths % 100)
+    return if (s >= 3600) String.format(Locale.ROOT, "%d:%02d:", s / 3600, s / 60 % 60) + rest else "${s / 60}:" + rest
+}
 
 fun size(bytes: Long) = if (bytes < 1_000_000) "${bytes / 1000} KB" else String.format(Locale.ROOT, "%.1f MB", bytes / 1e6)

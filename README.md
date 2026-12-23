@@ -16,16 +16,27 @@ Right-click a video, audio file or folder in Explorer, choose **Compress**, and 
 It is one small `.exe` with no installer and nothing running in the background. The compressing is done by [ffmpeg](https://ffmpeg.org), which you install separately.
 
 - **Custom size...** opens a small window. Type any size in MB and press Enter. The last size is remembered.
+- **Trim...** first lets you choose the part of the file to keep, then works like **Custom size...**.
 - **Discord (20 MB)** and **Discord Nitro Basic (50 MB)** start right away. Click **Edit presets...** in the window to set your own.
 
-You can add more files at any time. Until a file starts, click its **Target** to change the size, or select it and press **Remove** (or Delete).
+You can add more files at any time. Until a file starts, click its **Target** to change the size, press **Trim...** (or double-click it) to choose a part, or select it and press **Remove** (or Delete).
+
+## Trimming
+
+Drag the blue handles to the start and end of the part you want. The picture shows the frame under the red line, and the result begins and ends on exactly those frames.
+
+- **Space** plays the part you keep, with sound. Click the picture to pause.
+- **I** and **O** set the start and end at the red line, also while it plays: press I when the good part begins and O when it ends.
+- **←** and **→** move one frame (one second with Shift).
+
+The size limit goes to the part you keep, so a shorter part looks better. A short part is never made bigger than 1.5 times what it took in the original, so the result can be well under the limit.
 
 When it finishes, press **Copy** and paste straight into Discord with Ctrl+V.
 
 ## What it does
 
 - The original is never changed. The result is saved next to it as `clip (20MB).mp4`.
-- Files that already fit are skipped.
+- Files that already fit are skipped, unless you trimmed them.
 - Video becomes H.264 MP4. Resolution and frame rate are lowered only when the size needs it.
 - Audio becomes MP3, or Opus (`.ogg`) when the bitrate would drop below 96 kbps.
 - For a folder, every video and audio file directly inside it is compressed to fit the size on its own. Subfolders are not touched.
@@ -52,6 +63,8 @@ Windows may warn about an unknown app, because it is not signed: **More info**, 
 On Windows 11 the menu entry is under **Show more options**.
 
 The menu points to wherever `Compress.exe` is. If you move it, open it once from the new place and the menu is fixed. Until then, Windows asks which app to open the file with.
+
+To update, replace `Compress.exe` with the new one. The first time it runs, by opening it or from the menu, the menu gets any new items, such as **Trim...**.
 
 ## Build
 

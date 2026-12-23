@@ -8,6 +8,7 @@ using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
@@ -21,7 +22,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Compress")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
 
 static class Program
 {
@@ -36,7 +37,7 @@ static class Program
         SetErrorMode(1);   // a broken ffmpeg reports through our window, not a system popup
 
         double size = 0;
-        bool quiet = false;
+        bool quiet = false, trim = false;
         var paths = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
@@ -46,6 +47,7 @@ static class Program
                 case "--install": return ShellMenu.TryInstall(null) ? 0 : 1;
                 case "--uninstall": ShellMenu.Uninstall(); return 0;
                 case "--quiet": quiet = true; break;
+                case "--trim": trim = true; break;   // opens the trim window for each file
                 case "--size":
                     if (++i >= args.Length || !double.TryParse(args[i], NumberStyles.Float, CultureInfo.InvariantCulture, out size) || size <= 0)
                         return 2;
@@ -68,11 +70,11 @@ static class Program
             {
                 if (first)
                 {
-                    Application.Run(new MainForm(paths, size));
+                    Application.Run(new MainForm(paths, size, trim));
                     return 0;
                 }
             }
-            if (Handoff.Send(paths, size)) return 0;
+            if (Handoff.Send(paths, size, trim)) return 0;
         }
         return 1;
     }
@@ -111,6 +113,11 @@ sealed class Job
     public bool Finished;
     public string Output;
     public ListViewItem Row;
+    public double TrimStart, TrimEnd;      // the first and last kept frame, as shown
+    public double TrimFrom, TrimLength;    // what ffmpeg is given. TrimLength 0 = the whole file
+
+    public bool Trimmed { get { return TrimLength > 0; } }
+    public string TrimText { get { return Encoder.Clock(TrimStart) + "\u2013" + Encoder.Clock(TrimEnd); } }
 
     static readonly Regex OwnOutput = new Regex(@" \(\d+([.,]\d+)?MB\)( \(\d+\))?\.(mp4|mp3|ogg)$", RegexOptions.IgnoreCase);
 
@@ -310,11 +317,23 @@ static class Ffmpeg
 
     const int MissingDll = unchecked((int)0xC0000135);
 
+    // For the trim window: ffmpeg's output as raw bytes, at normal priority so the picture keeps up while a compression runs.
+    public static Process Open(string args)
+    {
+        string path = Find("ffmpeg.exe");
+        if (path == null) throw new Exception("ffmpeg was not found. Install it with: " + InstallCommand);
+        var p = new Process { StartInfo = new ProcessStartInfo(path, "-nostdin -v error " + args)
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, WorkingDirectory = Path.GetTempPath() } };
+        p.Start();
+        return p;
+    }
+
     // Chocolatey and Scoop start ffmpeg through a small launcher, so stop its children as well.
-    static void KillTree(Process p)
+    public static void KillTree(Process p)
     {
         try
         {
+            if (p.HasExited) return;
             var psi = new ProcessStartInfo("taskkill.exe", "/T /F /PID " + p.Id) { UseShellExecute = false, CreateNoWindow = true };
             using (var kill = Process.Start(psi)) kill.WaitForExit();
         }
@@ -453,13 +472,24 @@ static class Encoder
     public static Outcome Run(Job job, Action<double, string> report, CancellationToken ct)
     {
         // 1 MB = 1,000,000 bytes: the smaller definition, so the result fits whichever one the site uses.
-        long target = (long)(job.TargetMb * 1000000);
+        long limit = (long)(job.TargetMb * 1000000), target = limit;   // target: what to aim for, which a trim can lower
         var file = new FileInfo(job.Path);
         if (!file.Exists) throw new Exception("File not found");
-        if (file.Length <= target) return new Outcome { Message = "Already fits (" + Mb(file.Length) + ")" };
+        if (file.Length <= target && !job.Trimmed) return new Outcome { Message = "Already fits (" + Mb(file.Length) + ")" };
 
         report(0, "Reading...");
         MediaInfo media = MediaInfo.Probe(job.Path, ct);
+        string source = "-i \"" + job.Path + "\"";
+        if (job.Trimmed)
+        {
+            double length = Math.Min(job.TrimLength, media.Duration - job.TrimFrom);
+            if (length <= 0) throw new Exception("The trimmed part is past the end of the file");
+            // A short part can have far more room than it needs. Allow some more than the same part of the original had
+            // (H.264 needs more for the same look than newer formats), but no more: it would only be a bigger file.
+            target = Math.Min(target, (long)(file.Length * length / media.Duration * (media.HasVideo ? 1.5 : 1.05)));
+            media.Duration = length;
+            source = F("-ss {0:0.######} -t {1:0.######} ", job.TrimFrom, length) + source;   // before -i: cuts exactly at the frame
+        }
         double audioKbps = target * 8 / 1000.0 / media.Duration * 0.985;
         string ext = media.HasVideo ? ".mp4" : audioKbps >= 96 ? ".mp3" : ".ogg";
 
@@ -473,10 +503,10 @@ static class Encoder
         Directory.CreateDirectory(temp);
         try
         {
-            if (media.HasVideo) Video(job.Path, part, best, target, media, temp, report, ct);
-            else Audio(job.Path, part, best, target, media, audioKbps, temp, report, ct);
+            if (media.HasVideo) Video(source, part, best, target, media, temp, report, ct);
+            else Audio(source, part, best, target, media, audioKbps, temp, report, ct);
 
-            bool over = best.Size > target;
+            bool over = best.Size > limit;
             if (over) output = name + F(" ({0:0.##}MB)", best.Size / 1e6) + ext;   // named after its real size
             string stem = output.Substring(0, output.Length - ext.Length);
             for (int n = 2; File.Exists(output); n++) output = stem + " (" + n + ")" + ext;
@@ -492,7 +522,8 @@ static class Encoder
         }
     }
 
-    static void Video(string input, string part, Best best, long target, MediaInfo m, string temp, Action<double, string> report, CancellationToken ct)
+    // source: "-i file", with the trim in front when there is one.
+    static void Video(string source, string part, Best best, long target, MediaInfo m, string temp, Action<double, string> report, CancellationToken ct)
     {
         VideoPlan plan;
         double maxAudio = double.MaxValue;
@@ -505,8 +536,8 @@ static class Encoder
             // Scaling by a factor (not to a fixed size) stays right for phone videos that carry a rotation flag.
             string filter = F("{0}scale=round(iw*{1:0.######}/2)*2:round(ih*{1:0.######}/2)*2:flags=lanczos",
                 plan.Fps < m.Fps - 0.5 ? F("fps={0:0},", plan.Fps) : "", plan.Scale);
-            string common = F("-y -nostdin -v error -nostats -progress pipe:1 -i \"{0}\" -map 0:V:0 -vf \"{1}\" -c:v libx264 -preset medium -profile:v high -pix_fmt yuv420p -passlogfile pass",
-                input, filter);
+            string common = F("-y -nostdin -v error -nostats -progress pipe:1 {0} -map 0:V:0 -vf \"{1}\" -c:v libx264 -preset medium -profile:v high -pix_fmt yuv420p -passlogfile pass",
+                source, filter);
             string audio = "";
             if (m.Tracks.Count > 0)
             {
@@ -566,7 +597,7 @@ static class Encoder
         }
     }
 
-    static void Audio(string input, string part, Best best, long target, MediaInfo m, double budget, string temp, Action<double, string> report, CancellationToken ct)
+    static void Audio(string source, string part, Best best, long target, MediaInfo m, double budget, string temp, Action<double, string> report, CancellationToken ct)
     {
         // MP3 plays everywhere; below 96 kbps Opus sounds far better.
         bool mp3 = budget >= 96;
@@ -584,7 +615,7 @@ static class Encoder
             string potato = kbps < 16 ? PotatoHint : null;
 
             var pass = new Pass { Report = report, Label = attempt == 1 ? "Compressing" : "Adjusting size", Hint = lowest ?? potato, Duration = m.Duration, Expected = expected };
-            Ffmpeg.Run("ffmpeg.exe", F("-y -nostdin -v error -nostats -progress pipe:1 -i \"{0}\" -map 0:a:0 -ac {1} {2} \"{3}\"", input, channels, codec, part), temp, pass.At, ct);
+            Ffmpeg.Run("ffmpeg.exe", F("-y -nostdin -v error -nostats -progress pipe:1 {0} -map 0:a:0 -ac {1} {2} \"{3}\"", source, channels, codec, part), temp, pass.At, ct);
             expected = pass.Elapsed;
 
             long size = best.Offer(part, F("{0:0} kbps {1}", kbps, mp3 ? "MP3" : "Opus") + (potato == null ? "" : ", " + potato));
@@ -594,7 +625,16 @@ static class Encoder
     }
 
     public static string Mb(long bytes) { return bytes < 1000000 ? F("{0:0} KB", bytes / 1e3) : F("{0:0.0} MB", bytes / 1e6); }
-    static string F(string format, params object[] args) { return string.Format(CultureInfo.InvariantCulture, format, args); }
+
+    // 75.4 -> "1:15.40", 3725 -> "1:02:05.00"
+    public static string Clock(double seconds)
+    {
+        long hundredths = (long)Math.Round(Math.Max(0, seconds) * 100), s = hundredths / 100;
+        string rest = F("{0:00}.{1:00}", s % 60, hundredths % 100);
+        return s >= 3600 ? F("{0}:{1:00}:", s / 3600, s / 60 % 60) + rest : F("{0}:", s / 60) + rest;
+    }
+
+    public static string F(string format, params object[] args) { return string.Format(CultureInfo.InvariantCulture, format, args); }
 }
 
 // ---------------------------------------------------------------- sizes offered in the right-click menu
@@ -763,9 +803,19 @@ static class ShellMenu
     public static bool PointsHere { get { return string.Equals(Target, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase); } }
 
     // With its exe gone, Windows answers a click on the menu with "choose an app". Opening the moved exe once fixes that.
+    // A menu made by an older version gets the new items.
     public static void Repair()
     {
-        if (Installed && !File.Exists(Target) && !InTempFolder) Install(Application.ExecutablePath);
+        if (!Installed || InTempFolder) return;
+        if (!File.Exists(Target)) Install(Application.ExecutablePath);
+        else if (PointsHere && MadeBy < Version) Install(Target);
+    }
+
+    const int Version = 2;   // 2: Trim...
+
+    static int MadeBy
+    {
+        get { using (var k = Registry.CurrentUser.OpenSubKey(Classes + Shared)) { object v = k == null ? null : k.GetValue("Version"); return v is int ? (int)v : 1; } }
     }
 
     // Opened from inside a zip, a program runs from a temporary copy that is deleted afterwards.
@@ -797,10 +847,12 @@ static class ShellMenu
     {
         Uninstall();
         AddItem(exe, 0, "Custom size...", "");
+        AddItem(exe, 1, "Trim...", "--trim ");   // not "Cut": Explorer's own Cut is in the same menu
         List<Preset> presets = Preset.Load();
         for (int i = 0; i < presets.Count; i++)
             // Windows treats a leading @ as a resource and & as a shortcut key.
-            AddItem(exe, i + 1, presets[i].Label.TrimStart('@').Replace("&", "&&"), "--size " + presets[i].Mb.ToString("0.##", CultureInfo.InvariantCulture) + " ");
+            AddItem(exe, i + 2, presets[i].Label.TrimStart('@').Replace("&", "&&"), "--size " + presets[i].Mb.ToString("0.##", CultureInfo.InvariantCulture) + " ");
+        using (var k = Registry.CurrentUser.CreateSubKey(Classes + Shared)) k.SetValue("Version", Version, RegistryValueKind.DWord);
         foreach (string parent in Parents())
             using (var k = Registry.CurrentUser.CreateSubKey(parent))
             {
@@ -850,14 +902,15 @@ static class Handoff
 {
     public static readonly string Name = "CompressTool-" + Environment.UserName + "-" + Process.GetCurrentProcess().SessionId;
 
-    public static bool Send(List<string> paths, double size)
+    // Sent as "20\nfile\nfile", or "0 trim\nfile" for the Trim... item.
+    public static bool Send(List<string> paths, double size, bool trim)
     {
         try
         {
             using (var pipe = new NamedPipeClientStream(".", Name, PipeDirection.Out))
             {
                 pipe.Connect(2000);
-                string text = size.ToString(CultureInfo.InvariantCulture) + "\n" + string.Join("\n", paths);
+                string text = size.ToString(CultureInfo.InvariantCulture) + (trim ? " trim" : "") + "\n" + string.Join("\n", paths);
                 byte[] data = Encoding.UTF8.GetBytes(text);
                 pipe.Write(data, 0, data.Length);
                 pipe.WaitForPipeDrain();
@@ -868,7 +921,7 @@ static class Handoff
         catch (IOException) { return false; }
     }
 
-    public static void Listen(Action<List<string>, double> received)
+    public static void Listen(Action<List<string>, double, bool> received)
     {
         var thread = new Thread(delegate()
         {
@@ -880,7 +933,8 @@ static class Handoff
                     {
                         pipe.WaitForConnection();
                         string[] lines = new StreamReader(pipe, Encoding.UTF8).ReadToEnd().Split('\n');
-                        received(lines.Skip(1).Where(l => l.Length > 0).ToList(), double.Parse(lines[0], CultureInfo.InvariantCulture));
+                        string[] head = lines[0].Split(' ');
+                        received(lines.Skip(1).Where(l => l.Length > 0).ToList(), double.Parse(head[0], CultureInfo.InvariantCulture), head.Contains("trim"));
                     }
                 }
                 catch (IOException) { }
@@ -934,6 +988,9 @@ sealed class MainForm : Form
     readonly Button show = new Button { Text = "Show in folder", AutoSize = true, Enabled = false };
     readonly Button cancel = new Button { Text = "Close", AutoSize = true };
     readonly Button remove = new Button { Text = "Remove", AutoSize = true, Enabled = false };
+    readonly Button trim = new Button { Text = "Trim...", AutoSize = true, Enabled = false };
+    readonly List<Job> toTrim = new List<Job>();   // from the Trim... menu item, waiting for their turn
+    Job trimming;                                  // its trim window is open
     readonly SizeBox editor = new SizeBox { Visible = false };   // placed over a Target cell while it is being changed
     readonly List<Job> editing = new List<Job>();
     const int TargetColumn = 2, ResultColumn = 3;
@@ -946,7 +1003,7 @@ sealed class MainForm : Form
     CancellationTokenSource running;   // null when idle
     Job current;
 
-    public MainForm(List<string> paths, double presetMb)
+    public MainForm(List<string> paths, double presetMb, bool trimFirst)
     {
         Text = "Compress";
         Icon = new Icon(typeof(Program).Assembly.GetManifestResourceStream("app.ico"));
@@ -976,6 +1033,7 @@ sealed class MainForm : Form
         buttons.Controls.Add(show);
         buttons.Controls.Add(copy);
         buttons.Controls.Add(remove);
+        buttons.Controls.Add(trim);
 
         var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, Margin = Padding.Empty };
         bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -1025,7 +1083,7 @@ sealed class MainForm : Form
         show.Click += delegate { ShowInFolder(); };
         cancel.Click += delegate { if (running == null) Close(); else if (ConfirmStop()) Stop(); };
         DragEnter += delegate(object o, DragEventArgs e) { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
-        DragDrop += delegate(object o, DragEventArgs e) { Add((string[])e.Data.GetData(DataFormats.FileDrop), 0); };
+        DragDrop += delegate(object o, DragEventArgs e) { Add((string[])e.Data.GetData(DataFormats.FileDrop), 0, false); };
         FormClosing += delegate(object o, FormClosingEventArgs e)
         {
             // Never hold up a Windows shutdown with a question.
@@ -1039,12 +1097,12 @@ sealed class MainForm : Form
             size.Value = Math.Max(size.Minimum, Math.Min(size.Maximum, presetMb > 0 ? (decimal)presetMb : LastSize));
             size.Select(0, 20);   // ready to type a number and press Enter
             size.Focus();
-            Add(paths, presetMb);
-            Handoff.Listen(delegate(List<string> more, double mb)
+            Add(paths, presetMb, trimFirst);
+            Handoff.Listen(delegate(List<string> more, double mb, bool trimMore)
             {
                 BeginInvoke((Action)delegate
                 {
-                    Add(more, mb);
+                    Add(more, mb, trimMore);
                     if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                     Activate();
                 });
@@ -1057,13 +1115,20 @@ sealed class MainForm : Form
     void SetUpList()
     {
         var menu = new ContextMenuStrip();
+        ToolStripItem trimItem = menu.Items.Add("Trim...", null, delegate { TrimSelected(); });
         menu.Items.Add("Change target size...", null, delegate { EditTargets(); });
         menu.Items.Add("Remove from list", null, delegate { RemoveSelected(); });
-        menu.Opening += delegate(object o, CancelEventArgs e) { e.Cancel = SelectedWaiting().Count == 0; };
+        menu.Opening += delegate(object o, CancelEventArgs e)
+        {
+            e.Cancel = SelectedWaiting().Count == 0;
+            trimItem.Enabled = CanTrim;
+        };
         list.ContextMenuStrip = menu;
 
         remove.Click += delegate { RemoveSelected(); };
-        list.SelectedIndexChanged += delegate { remove.Enabled = SelectedWaiting().Count > 0; };
+        trim.Click += delegate { TrimSelected(); };
+        list.SelectedIndexChanged += delegate { remove.Enabled = SelectedWaiting().Count > 0; trim.Enabled = CanTrim; };
+        list.MouseDoubleClick += delegate(object o, MouseEventArgs e) { if (!IsEditableTarget(e.Location)) TrimSelected(); };
         list.KeyDown += delegate(object o, KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Delete) RemoveSelected();
@@ -1147,7 +1212,7 @@ sealed class MainForm : Form
             Color color = waiting ? SystemColors.HotTrack : list.ForeColor;   // link colour while it can be changed
             if (cell.Text != text) cell.Text = text;
             if (cell.ForeColor != color) cell.ForeColor = color;
-            if (waiting) SetResult(job, job.Queued ? "Waiting" : "Press Start");
+            if (waiting) SetResult(job, (job.Queued ? "Waiting" : "Press Start") + (job.Trimmed ? ", keeping " + job.TrimText : ""));
         }
     }
 
@@ -1191,6 +1256,7 @@ sealed class MainForm : Form
         notice.Visible = false;
         RunNext();
         UpdateButtons();
+        TrimNext();
     }
 
     void ChooseFfmpeg()
@@ -1231,7 +1297,8 @@ sealed class MainForm : Form
     }
 
     // mb > 0 comes from a preset and starts right away; 0 waits for the Start button.
-    void Add(IEnumerable<string> paths, double mb)
+    // With trim, each file (not the files of a folder) opens the trim window in turn.
+    void Add(IEnumerable<string> paths, double mb, bool trim)
     {
         foreach (string path in paths)
         {
@@ -1248,11 +1315,53 @@ sealed class MainForm : Form
                 job.Queued = mb > 0;
                 list.Items.Add(job.Row);
                 jobs.Add(job);
+                if (trim && !job.FromFolder) toTrim.Add(job);
             }
         }
         FitColumns();   // a long list gains a vertical scrollbar
         if (mb > 0) RunNext();
         UpdateButtons();
+        if (toTrim.Count > 0) BeginInvoke((Action)TrimNext);   // after the window has appeared
+    }
+
+    bool CanTrim { get { return ready && trimming == null && SelectedWaiting().Count == 1; } }
+
+    void TrimSelected()
+    {
+        if (CanTrim) Trim(SelectedWaiting()[0]);
+    }
+
+    void TrimNext()
+    {
+        if (trimming != null || !ready) return;
+        while (toTrim.Count > 0)
+        {
+            Job job = toTrim[0];
+            toTrim.RemoveAt(0);
+            if (jobs.Contains(job) && IsWaiting(job)) { Trim(job); return; }
+        }
+    }
+
+    void Trim(Job job)
+    {
+        EndEdit(true);
+        trimming = job;   // keeps it from starting meanwhile
+        UpdateButtons();
+        using (var form = new TrimForm(job, Font))
+        {
+            if (form.ShowDialog(this) == DialogResult.OK)
+            {
+                job.TrimStart = form.Start;
+                job.TrimEnd = form.End;
+                job.TrimFrom = form.From;
+                job.TrimLength = form.Length;
+            }
+        }
+        trimming = null;
+        if (size.Enabled) size.Focus();   // ready for Enter to start
+        RunNext();
+        UpdateButtons();
+        BeginInvoke((Action)TrimNext);
     }
 
     // The last size typed in, kept between runs.
@@ -1283,7 +1392,7 @@ sealed class MainForm : Form
     void RunNext()
     {
         if (running != null || !ready) return;
-        Job job = jobs.FirstOrDefault(j => j.Queued && !j.Finished && !editing.Contains(j));
+        Job job = jobs.FirstOrDefault(j => j.Queued && !j.Finished && !editing.Contains(j) && j != trimming);
         if (job == null) return;
 
         current = job;
@@ -1351,6 +1460,7 @@ sealed class MainForm : Form
     {
         ShowRows();
         remove.Enabled = SelectedWaiting().Count > 0;
+        trim.Enabled = CanTrim;
         bool unstarted = jobs.Any(j => !j.Finished && !j.Queued);
         size.Enabled = unstarted || jobs.Count == 0;
         start.Enabled = size.Enabled && ready;
@@ -1382,5 +1492,803 @@ sealed class MainForm : Form
     {
         string last = Outputs().LastOrDefault();
         if (last != null) Process.Start("explorer.exe", "/select,\"" + last + "\"");
+    }
+}
+
+// ---------------------------------------------------------------- trim window
+
+// ffmpeg hands the trim window pictures as BMP and sound as raw samples, through a pipe.
+static class Pipe
+{
+    public static int ReadFull(Stream s, byte[] buffer, int count)
+    {
+        int got = 0, n;
+        while (got < count && (n = s.Read(buffer, got, count - got)) > 0) got += n;
+        return got;
+    }
+
+    // One picture from "-f image2pipe -c:v bmp", or null at the end.
+    public static Bitmap ReadBmp(Stream s)
+    {
+        var head = new byte[54];
+        if (ReadFull(s, head, 54) < 54 || head[0] != 'B' || head[1] != 'M') return null;
+        int size = BitConverter.ToInt32(head, 2), offset = BitConverter.ToInt32(head, 10);
+        int width = BitConverter.ToInt32(head, 18), height = BitConverter.ToInt32(head, 22), bits = BitConverter.ToInt16(head, 28);
+        if (offset < 54 || size < offset || bits != 24 || width <= 0 || height == 0) return null;
+        var data = new byte[size - 54];
+        if (ReadFull(s, data, data.Length) < data.Length) return null;
+
+        int rows = Math.Abs(height), stride = (width * 3 + 3) & ~3;
+        if (offset - 54 + (long)rows * stride > data.Length) return null;
+        var bmp = new Bitmap(width, rows, PixelFormat.Format24bppRgb);
+        BitmapData pixels = bmp.LockBits(new Rectangle(0, 0, width, rows), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+        for (int y = 0; y < rows; y++)   // a positive height means the bottom row comes first
+            Marshal.Copy(data, offset - 54 + (height > 0 ? rows - 1 - y : y) * stride, pixels.Scan0 + y * pixels.Stride, width * 3);
+        bmp.UnlockBits(pixels);
+        return bmp;
+    }
+}
+
+// The picture at one moment. Requests that arrive while one is running replace each other, so dragging never builds a backlog.
+sealed class Stills
+{
+    readonly string path;
+    readonly object gate = new object();
+    double wanted = -1;
+    Size wantedBox;
+    bool closed;
+    Process running;
+    public Action<Bitmap> Ready;   // called on the worker thread
+
+    public Stills(string path)
+    {
+        this.path = path;
+        new Thread(Work) { IsBackground = true }.Start();
+    }
+
+    public void Show(double seconds, Size box)
+    {
+        lock (gate) { wanted = seconds; wantedBox = box; Monitor.Pulse(gate); }
+    }
+
+    public void Close()
+    {
+        Process p;
+        lock (gate) { closed = true; p = running; Monitor.Pulse(gate); }
+        if (p != null) ThreadPool.QueueUserWorkItem(delegate { Ffmpeg.KillTree(p); });
+    }
+
+    void Work()
+    {
+        while (true)
+        {
+            double t;
+            Size box;
+            lock (gate)
+            {
+                while (wanted < 0 && !closed) Monitor.Wait(gate);
+                if (closed) return;
+                t = wanted;
+                box = wantedBox;
+                wanted = -1;
+            }
+            // Seeking before -i is exact: the picture is the first frame at or after t, the same one a trim there starts with.
+            // At the very end there is no frame after t, so take the last one of the file.
+            Bitmap b = Grab(Encoder.F("-ss {0:0.######} ", t), "-frames:v 1 ", box) ?? Grab("-sseof -1 ", "", box);
+            if (b == null) continue;
+            lock (gate) if (closed) { b.Dispose(); return; }
+            Ready(b);
+        }
+    }
+
+    Bitmap Grab(string before, string after, Size box)
+    {
+        Process p;
+        try
+        {
+            p = Ffmpeg.Open(Encoder.F("{0}-i \"{1}\" -map 0:V:0 {2}-vf \"scale=w={3}:h={4}:force_original_aspect_ratio=decrease\" -f image2pipe -c:v bmp pipe:1",
+                before, path, after, box.Width, box.Height));
+        }
+        catch (Exception) { return null; }
+        lock (gate)
+        {
+            if (closed) { Ffmpeg.KillTree(p); p.Dispose(); return null; }
+            running = p;
+        }
+        Bitmap last = null;
+        try
+        {
+            Bitmap next;
+            while ((next = Pipe.ReadBmp(p.StandardOutput.BaseStream)) != null)
+            {
+                if (last != null) last.Dispose();
+                last = next;
+            }
+            p.WaitForExit();
+        }
+        catch (Exception) { }
+        lock (gate) running = null;
+        p.Dispose();
+        return last;
+    }
+}
+
+// 16-bit stereo sound to the default device, through waveOut, which every Windows has.
+sealed class Speaker
+{
+    public const int Rate = 48000;
+    const int Count = 6, Bytes = Rate / 10 * 4;   // six buffers of 100 ms
+    const int Queued = 0x10;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Format { public short Tag, Channels; public int SamplesPerSec, BytesPerSec; public short BlockAlign, Bits, Extra; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Header { public IntPtr Data; public int Length, Recorded; public IntPtr User; public int Flags, Loops; public IntPtr Next, Reserved; }
+
+    [DllImport("winmm.dll")] static extern int waveOutOpen(out IntPtr device, int id, ref Format format, IntPtr callback, IntPtr instance, int flags);
+    [DllImport("winmm.dll")] static extern int waveOutPrepareHeader(IntPtr device, IntPtr header, int size);
+    [DllImport("winmm.dll")] static extern int waveOutUnprepareHeader(IntPtr device, IntPtr header, int size);
+    [DllImport("winmm.dll")] static extern int waveOutWrite(IntPtr device, IntPtr header, int size);
+    [DllImport("winmm.dll")] static extern int waveOutPause(IntPtr device);
+    [DllImport("winmm.dll")] static extern int waveOutRestart(IntPtr device);
+    [DllImport("winmm.dll")] static extern int waveOutReset(IntPtr device);
+    [DllImport("winmm.dll")] static extern int waveOutClose(IntPtr device);
+
+    static readonly int HeaderSize = Marshal.SizeOf(typeof(Header)), FlagsAt = Marshal.OffsetOf(typeof(Header), "Flags").ToInt32();
+    readonly IntPtr device;
+    readonly IntPtr[] headers = new IntPtr[Count], buffers = new IntPtr[Count];
+    readonly object gate = new object();
+    volatile bool silenced;
+    public volatile bool Ready;   // the first sound is waiting to play, or there is none
+    Thread feeder;
+
+    Speaker(IntPtr device)
+    {
+        this.device = device;
+        for (int i = 0; i < Count; i++)
+        {
+            buffers[i] = Marshal.AllocHGlobal(Bytes);
+            headers[i] = Marshal.AllocHGlobal(HeaderSize);
+            Marshal.StructureToPtr(new Header(), headers[i], false);
+        }
+    }
+
+    // Null without a sound device. Starts paused, so the sound can wait for the first picture.
+    public static Speaker Open()
+    {
+        var format = new Format { Tag = 1, Channels = 2, SamplesPerSec = Rate, BytesPerSec = Rate * 4, BlockAlign = 4, Bits = 16 };
+        IntPtr device;
+        if (waveOutOpen(out device, -1, ref format, IntPtr.Zero, IntPtr.Zero, 0) != 0) return null;
+        waveOutPause(device);
+        return new Speaker(device);
+    }
+
+    public void Start() { lock (gate) if (!silenced) waveOutRestart(device); }
+
+    public void Feed(Stream pcm)
+    {
+        feeder = new Thread(delegate()
+        {
+            var chunk = new byte[Bytes];
+            try
+            {
+                for (int i = 0; ; i = (i + 1) % Count)
+                {
+                    while ((Marshal.ReadInt32(headers[i], FlagsAt) & Queued) != 0)
+                    {
+                        if (silenced) return;
+                        Thread.Sleep(5);
+                    }
+                    int n = Pipe.ReadFull(pcm, chunk, Bytes);
+                    if (n <= 0) return;
+                    lock (gate)
+                    {
+                        if (silenced) return;
+                        waveOutUnprepareHeader(device, headers[i], HeaderSize);
+                        Marshal.Copy(chunk, 0, buffers[i], n);
+                        Marshal.StructureToPtr(new Header { Data = buffers[i], Length = n }, headers[i], false);
+                        waveOutPrepareHeader(device, headers[i], HeaderSize);
+                        waveOutWrite(device, headers[i], HeaderSize);
+                    }
+                    Ready = true;
+                }
+            }
+            catch (Exception) { }
+            finally { Ready = true; }
+        }) { IsBackground = true };
+        feeder.Start();
+    }
+
+    // Quiet at once. Close frees everything, after the ffmpeg feeding it has been stopped.
+    public void Silence()
+    {
+        lock (gate) { silenced = true; waveOutReset(device); }
+    }
+
+    public void Close()
+    {
+        Silence();
+        if (feeder != null && !feeder.Join(3000)) return;   // still stuck reading: better to leave the memory than free it under it
+        for (int i = 0; i < Count; i++)
+        {
+            waveOutUnprepareHeader(device, headers[i], HeaderSize);
+            Marshal.FreeHGlobal(headers[i]);
+            Marshal.FreeHGlobal(buffers[i]);
+        }
+        waveOutClose(device);
+    }
+}
+
+// Plays part of a file in the trim window: pictures from one ffmpeg, sound from another, both following one stopwatch.
+sealed class Playback
+{
+    public readonly double First, Length;   // Length: from the first frame to where the sound stops
+    public double ShownAt { get; private set; }   // the time of the picture last handed out
+    readonly double fps;
+    readonly Queue<Bitmap> frames = new Queue<Bitmap>();
+    int taken;
+    bool videoEnded, stopped;
+    readonly Process video, sound;
+    readonly Speaker speaker;
+    readonly Stopwatch clock = new Stopwatch(), waiting = Stopwatch.StartNew();
+
+    // Plays from the frame at first until the time until. half: half a frame, so rounding cannot pick a neighbouring frame.
+    public Playback(string path, MediaInfo m, double first, double until, double half, Size box)
+    {
+        First = ShownAt = first;
+        Length = until - first;
+        double from = Math.Max(0, first - half);
+        string input = Encoder.F("-ss {0:0.######} -t {1:0.######} -i \"{2}\" ", from, until - from, path);
+        try
+        {
+            if (m.HasVideo)
+            {
+                fps = m.Fps;
+                while (fps > 31) fps /= 2;   // 60 fps plays at 30: smooth enough, and half the work
+                video = Ffmpeg.Open(input + Encoder.F("-map 0:V:0 -vf \"fps={0:0.######},scale=w={1}:h={2}:force_original_aspect_ratio=decrease\" -f image2pipe -c:v bmp pipe:1",
+                    fps, box.Width, box.Height));
+                new Thread(ReadFrames) { IsBackground = true }.Start();
+            }
+            if (m.Tracks.Count > 0)
+            {
+                speaker = Speaker.Open();
+                if (speaker != null)
+                {
+                    sound = Ffmpeg.Open(input + "-map 0:a:0 -ac 2 -ar " + Speaker.Rate + " -f s16le pipe:1");
+                    speaker.Feed(sound.StandardOutput.BaseStream);
+                }
+            }
+        }
+        catch (Exception) { Stop(); throw; }
+    }
+
+    public bool Started { get { return clock.IsRunning; } }
+    public double Now { get { return clock.Elapsed.TotalSeconds; } }
+
+    // Picture and sound start together, once both have something (or after a few seconds, with whatever there is).
+    public void StartWhenReady()
+    {
+        if (clock.IsRunning) return;
+        bool ready;
+        lock (frames) ready = (video == null || frames.Count > 0 || videoEnded) && (speaker == null || speaker.Ready);
+        if (!ready && waiting.Elapsed.TotalSeconds < 3) return;
+        clock.Start();
+        if (speaker != null) speaker.Start();
+    }
+
+    // The newest picture that is due, or null to keep the one on screen.
+    public Bitmap Frame()
+    {
+        Bitmap due = null;
+        double now = Now;
+        lock (frames)
+        {
+            while (frames.Count > 0 && taken / fps <= now)
+            {
+                if (due != null) due.Dispose();
+                due = frames.Dequeue();
+                ShownAt = First + taken / fps;
+                taken++;
+            }
+            Monitor.PulseAll(frames);
+        }
+        return due;
+    }
+
+    void ReadFrames()
+    {
+        try
+        {
+            Bitmap b;
+            while ((b = Pipe.ReadBmp(video.StandardOutput.BaseStream)) != null)
+            {
+                lock (frames)
+                {
+                    while (frames.Count >= 8 && !stopped) Monitor.Wait(frames);
+                    if (stopped) { b.Dispose(); return; }
+                    frames.Enqueue(b);
+                }
+            }
+        }
+        catch (Exception) { }
+        finally { lock (frames) videoEnded = true; }
+    }
+
+    public void Stop()
+    {
+        lock (frames) { stopped = true; Monitor.PulseAll(frames); }
+        if (speaker != null) speaker.Silence();
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            foreach (Process p in new[] { video, sound })
+                if (p != null) { Ffmpeg.KillTree(p); p.Dispose(); }
+            if (speaker != null) speaker.Close();
+            lock (frames) while (frames.Count > 0) frames.Dequeue().Dispose();
+        });
+    }
+}
+
+// The timeline: handles around the part to keep, the sound's loudness behind it, and a red line where the picture is from.
+sealed class TrimBar : Control
+{
+    public double Duration = 1, Start, End = 1, Position;
+    public float[] Loudness;              // peaks, filled in while the sound is read
+    public Action<int, double> Dragged;   // 0: start handle, 1: end handle, 2: the red line
+    int dragging = -1, grabbedAt;
+
+    static readonly Color Accent = Color.FromArgb(0, 120, 215), Line = Color.FromArgb(220, 40, 40);
+
+    public TrimBar()
+    {
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+    }
+
+    int Grip { get { return Math.Max(8, Font.Height * 2 / 3); } }
+    Rectangle Track { get { return new Rectangle(Grip, 0, Math.Max(1, Width - 2 * Grip), Height); } }
+    int X(double t) { Rectangle r = Track; return r.Left + (int)Math.Round(t / Duration * r.Width); }
+    double Time(int x) { Rectangle r = Track; return Math.Max(0, Math.Min(Duration, (double)(x - r.Left) / r.Width * Duration)); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.Clear(BackColor);
+        Rectangle r = Track;
+        using (var outside = new SolidBrush(Color.FromArgb(222, 222, 222))) g.FillRectangle(outside, r);
+        if (!Enabled) return;
+
+        int xs = X(Start), xe = X(End), border = Math.Max(2, Grip / 4);
+        g.FillRectangle(Brushes.White, xs, r.Top, xe - xs, r.Height);
+
+        float[] peaks = Loudness;
+        if (peaks != null)
+        {
+            float middle = r.Top + r.Height / 2f, room = (r.Height - 2 * border - 4) / 2f;
+            using (Pen kept = new Pen(Color.FromArgb(110, 140, 185)), cut = new Pen(Color.FromArgb(175, 175, 175)))
+                for (int x = r.Left; x < r.Right; x++)
+                {
+                    int from = (int)((long)(x - r.Left) * peaks.Length / r.Width);
+                    int to = Math.Max(from + 1, (int)((long)(x + 1 - r.Left) * peaks.Length / r.Width));
+                    float peak = 0;
+                    for (int i = from; i < to && i < peaks.Length; i++) peak = Math.Max(peak, peaks[i]);
+                    float h = (float)Math.Sqrt(peak) * room;   // square root, so quiet parts still show
+                    if (h >= 0.5f) g.DrawLine(x >= xs && x < xe ? kept : cut, x, middle - h, x, middle + h);
+                }
+        }
+
+        // A frame around the kept part, thick where the handles are.
+        using (var accent = new SolidBrush(Accent))
+        {
+            g.FillRectangle(accent, xs - Grip, r.Top, Grip, r.Height);
+            g.FillRectangle(accent, xe, r.Top, Grip, r.Height);
+            g.FillRectangle(accent, xs, r.Top, xe - xs, border);
+            g.FillRectangle(accent, xs, r.Bottom - border, xe - xs, border);
+        }
+        int top = r.Top + r.Height * 3 / 8, bottom = r.Bottom - r.Height * 3 / 8;
+        using (var grip = new Pen(Color.White, Math.Max(1, Grip / 5)))
+        {
+            g.DrawLine(grip, xs - Grip / 2, top, xs - Grip / 2, bottom);
+            g.DrawLine(grip, xe + Grip / 2, top, xe + Grip / 2, bottom);
+        }
+        using (var line = new SolidBrush(Line)) g.FillRectangle(line, X(Position) - 1, r.Top, 2, r.Height);
+    }
+
+    // 0: start handle, 1: end handle, 2: neither.
+    int Hit(int x)
+    {
+        int xs = X(Start), xe = X(End);
+        bool onStart = x >= xs - Grip - 2 && x <= xs + 3, onEnd = x >= xe - 3 && x <= xe + Grip + 2;
+        if (onStart && onEnd) return x < (xs + xe) / 2 ? 0 : 1;
+        return onStart ? 0 : onEnd ? 1 : 2;
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left || !Enabled) return;
+        dragging = Hit(e.X);
+        grabbedAt = dragging == 0 ? e.X - X(Start) : dragging == 1 ? e.X - X(End) : 0;   // a handle does not jump under the mouse
+        Capture = true;
+        Drag(e.X);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragging >= 0) Drag(e.X);
+        else Cursor = Enabled && Hit(e.X) < 2 ? Cursors.SizeWE : Cursors.Default;
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        dragging = -1;
+        Capture = false;
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        dragging = -1;
+    }
+
+    void Drag(int x)
+    {
+        if (Dragged != null) Dragged(dragging, Time(x - grabbedAt));
+    }
+}
+
+// Choose the part of a file to keep. The pictures come from ffmpeg, so it shows anything ffmpeg can read.
+sealed class TrimForm : Form
+{
+    public double Start, End, From, Length;   // the result, as in Job. Length 0: the whole file
+
+    const double Shortest = 0.1;
+    readonly string path;
+    MediaInfo media;
+    double duration, frame, step, position, start, end;   // frame: one frame's length, 0 for audio
+    readonly PictureBox picture = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Black, Margin = Padding.Empty };
+    readonly TrimBar bar = new TrimBar { Dock = DockStyle.Fill, Margin = new Padding(0, 6, 0, 6), Enabled = false };
+    readonly Button play = new Button { Text = "Play", AutoSize = true, Enabled = false };
+    readonly Button setStart = new Button { Text = "Start here", AutoSize = true, Enabled = false };
+    readonly Button setEnd = new Button { Text = "End here", AutoSize = true, Enabled = false };
+    readonly Button all = new Button { Text = "Keep all", AutoSize = true, Enabled = false };
+    readonly Button ok = new Button { Text = "OK", AutoSize = true, Enabled = false };
+    readonly Button cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+    readonly Label at = new Label { Text = "Reading...", AutoSize = true, Anchor = AnchorStyles.Left };
+    readonly Label keep = new Label { AutoSize = true, Anchor = AnchorStyles.Left };
+    readonly Label hint = new Label { AutoSize = true, ForeColor = SystemColors.GrayText, Margin = new Padding(3, 2, 3, 8) };
+    readonly TableLayoutPanel layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(8) };
+    readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 15 };
+    readonly CancellationTokenSource closing = new CancellationTokenSource();
+    readonly object gate = new object();
+    Stills stills;
+    Playback playing;
+    Process loudness;
+    FormWindowState shownState;
+
+    public TrimForm(Job job, Font font)
+    {
+        path = job.Path;
+        Text = "Trim - " + Path.GetFileName(path);
+        Font = font;
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(800, 580);
+        MinimumSize = new Size(600, 360);
+        StartPosition = FormStartPosition.CenterParent;
+        ShowIcon = ShowInTaskbar = MinimizeBox = false;
+
+        play.MinimumSize = new Size(80, 0);   // "Play" and "Pause" take the same room
+        var tips = new ToolTip();
+        tips.SetToolTip(play, "Space, or click the picture");
+        tips.SetToolTip(setStart, "Start where the red line is (I)");
+        tips.SetToolTip(setEnd, "End where the red line is (O)");
+        tips.SetToolTip(bar, "Drag the blue handles to choose the part to keep. Click anywhere else to see that moment.");
+
+        var controls = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+        controls.Controls.AddRange(new Control[] { play, setStart, setEnd, at });
+        hint.Text = Hint("one frame");
+        var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty, Anchor = AnchorStyles.Right };
+        buttons.Controls.AddRange(new Control[] { all, ok, cancel });
+        var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, Margin = Padding.Empty };
+        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bottom.Controls.Add(keep, 0, 0);
+        bottom.Controls.Add(buttons, 1, 0);
+
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.Controls.Add(picture, 0, 0);
+        layout.Controls.Add(bar, 0, 1);
+        layout.Controls.Add(controls, 0, 2);
+        layout.Controls.Add(hint, 0, 3);
+        layout.Controls.Add(bottom, 0, 4);
+        Controls.Add(layout);
+
+        AcceptButton = ok;
+        CancelButton = cancel;
+        ok.Click += delegate { Accept(); };
+        all.Click += delegate { start = 0; end = duration; UpdateView(); };
+        play.Click += delegate { TogglePlay(); };
+        picture.Click += delegate { if (media != null) TogglePlay(); };
+        setStart.Click += delegate { SetStart(); };
+        setEnd.Click += delegate { SetEnd(); };
+        bar.Dragged = Dragged;
+        tick.Tick += delegate { Tick(); };
+        ResizeEnd += delegate { ShowStill(); };   // a sharper picture for the new size
+        SizeChanged += delegate { if (WindowState != shownState) { shownState = WindowState; ShowStill(); } };
+        Shown += delegate { shownState = WindowState; Read(job); };
+        FormClosed += delegate { CleanUp(); };
+    }
+
+    static string Hint(string step)
+    {
+        return "Space: play or pause.  \u2190 \u2192: " + step + " (with Shift: one second).  I and O: start and end at the red line.";
+    }
+
+    void Read(Job job)
+    {
+        CancellationToken ct = closing.Token;
+        new Thread(delegate()
+        {
+            try
+            {
+                MediaInfo m = MediaInfo.Probe(path, ct);
+                Post(delegate { Begin(m, job); });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception e)
+            {
+                Post(delegate { MessageBox.Show(this, e.Message, Text); Close(); });
+            }
+        }) { IsBackground = true }.Start();
+    }
+
+    void Begin(MediaInfo m, Job job)
+    {
+        media = m;
+        duration = m.Duration;
+        frame = m.HasVideo ? 1 / m.Fps : 0;
+        step = m.HasVideo ? frame : 0.05;
+        start = job.Trimmed ? Math.Min(job.TrimStart, duration) : 0;
+        end = job.Trimmed ? Math.Min(Math.Max(job.TrimEnd, start), duration) : duration;
+        position = start;
+        bar.Duration = Math.Max(duration, 0.001);
+        foreach (Control c in new Control[] { bar, play, setStart, setEnd, ok }) c.Enabled = true;
+
+        if (m.HasVideo)
+        {
+            stills = new Stills(path);
+            stills.Ready = delegate(Bitmap b) { Post(delegate { if (playing == null) ShowPicture(b); else b.Dispose(); }); };
+            ShowStill();
+        }
+        else
+        {
+            // Only sound: the loudness takes the picture's place.
+            hint.Text = Hint("a twentieth of a second");
+            int taller = picture.Height - bar.Height;
+            picture.Visible = false;
+            layout.RowStyles[0] = new RowStyle(SizeType.Absolute, 0);
+            layout.RowStyles[1] = new RowStyle(SizeType.Percent, 100);
+            MinimumSize = new Size(MinimumSize.Width, 0);
+            if (WindowState == FormWindowState.Normal && taller > 0)
+            {
+                Height -= taller;
+                Top += taller / 2;
+            }
+            MinimumSize = new Size(MinimumSize.Width, Height - bar.Height / 2);
+        }
+        if (m.Tracks.Count > 0) ReadLoudness();
+        ok.Focus();
+        UpdateView();
+    }
+
+    // On video every time is a frame's time, and ffmpeg is asked for half a frame earlier or later than that.
+    // So rounding can never pick the next frame: what the window shows is exactly what is kept.
+    double Snap(double t)
+    {
+        t = Math.Max(0, Math.Min(duration, t));
+        return frame > 0 ? Math.Min(duration, Math.Round(t / frame) * frame) : t;
+    }
+
+    double Half { get { return frame / 2; } }
+    double CutEnd { get { return end + Half; } }   // the end handle's frame is kept
+    double Kept { get { return Math.Min(end + frame, duration) - start; } }
+    bool Whole { get { return start < Math.Max(Half, 0.0005) && end >= duration - Math.Max(frame * 1.5, 0.0005); } }
+
+    void UpdateView()
+    {
+        if (media == null) return;
+        bar.Start = start;
+        bar.End = end;
+        bar.Position = position;
+        bar.Invalidate();
+        at.Text = Encoder.Clock(position) + " / " + Encoder.Clock(duration);
+        keep.Text = Whole ? "Keeping all of it" : "Keeping " + Encoder.Clock(start) + " to " + Encoder.Clock(end) + ", " + Encoder.Clock(Kept) + " long";
+        all.Enabled = !Whole;
+    }
+
+    Size Box()
+    {
+        Size s = picture.ClientSize;
+        double k = Math.Min(1, Math.Min(1280.0 / Math.Max(1, s.Width), 720.0 / Math.Max(1, s.Height)));
+        return new Size(Math.Max(64, (int)(s.Width * k)), Math.Max(36, (int)(s.Height * k)));
+    }
+
+    void ShowStill()
+    {
+        if (stills != null && playing == null) stills.Show(Math.Max(0, position - Half), Box());
+    }
+
+    void ShowPicture(Bitmap b)
+    {
+        if (IsDisposed) { b.Dispose(); return; }
+        Image old = picture.Image;
+        picture.Image = b;
+        if (old != null) old.Dispose();
+    }
+
+    void Dragged(int what, double t)
+    {
+        StopPlaying();
+        if (what == 0) position = start = Snap(Math.Min(t, end - Shortest));
+        else if (what == 1) position = end = Snap(Math.Max(t, start + Shortest));
+        else position = Snap(t);
+        ShowStill();
+        UpdateView();
+    }
+
+    void Seek(double t)
+    {
+        StopPlaying();
+        position = Snap(t);
+        ShowStill();
+        UpdateView();
+    }
+
+    // Also while playing: press I when the good part begins.
+    void SetStart()
+    {
+        if (position > end - Shortest) end = duration;
+        start = Snap(Math.Min(position, end - Shortest));
+        UpdateView();
+    }
+
+    void SetEnd()
+    {
+        StopPlaying();
+        if (position < start + Shortest) start = 0;
+        end = Snap(Math.Max(position, start + Shortest));
+        position = end;
+        ShowStill();
+        UpdateView();
+    }
+
+    void TogglePlay()
+    {
+        if (playing != null) { StopPlaying(); return; }
+        if (position < start - 0.0005 || position > end - Math.Max(frame, 0.05)) position = start;   // at the end: from the start again
+        try { playing = new Playback(path, media, position, CutEnd, Half, Box()); }
+        catch (Exception e) { MessageBox.Show(this, e.Message, Text); return; }
+        play.Text = "Pause";
+        tick.Start();
+        UpdateView();
+    }
+
+    void Tick()
+    {
+        if (playing == null) { tick.Stop(); return; }
+        playing.StartWhenReady();
+        if (!playing.Started) return;
+        Bitmap b = playing.Frame();
+        if (b != null) ShowPicture(b);
+        if (playing.Now >= playing.Length)
+        {
+            StopPlaying();
+            position = end;
+        }
+        else if (frame == 0) position = playing.First + playing.Now;
+        else if (b != null) position = Snap(playing.ShownAt);   // pausing leaves the line on the frame in view
+        UpdateView();
+    }
+
+    void StopPlaying()
+    {
+        if (playing == null) return;
+        playing.Stop();
+        playing = null;
+        tick.Stop();
+        play.Text = "Play";
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keys)
+    {
+        if (media != null)
+            switch (keys)
+            {
+                case Keys.Space: TogglePlay(); return true;
+                case Keys.Left: Seek(position - step); return true;
+                case Keys.Right: Seek(position + step); return true;
+                case Keys.Shift | Keys.Left: Seek(position - 1); return true;
+                case Keys.Shift | Keys.Right: Seek(position + 1); return true;
+                case Keys.Home: Seek(start); return true;
+                case Keys.End: Seek(end); return true;
+                case Keys.I: SetStart(); return true;
+                case Keys.O: SetEnd(); return true;
+                case Keys.Enter: if (ActiveControl != cancel) { Accept(); return true; } break;
+            }
+        return base.ProcessCmdKey(ref msg, keys);
+    }
+
+    void Accept()
+    {
+        if (media == null) return;
+        StopPlaying();
+        bool whole = Whole;
+        Start = start;
+        End = end;
+        From = Math.Max(0, start - Half);
+        Length = whole ? 0 : CutEnd - From;
+        DialogResult = DialogResult.OK;
+    }
+
+    // Peaks of the first audio track, read at a low rate. The timeline fills in as it goes.
+    void ReadLoudness()
+    {
+        const int Rate = 8000;
+        var peaks = new float[2000];
+        bar.Loudness = peaks;
+        double total = Math.Max(1, duration * Rate);
+        new Thread(delegate()
+        {
+            try
+            {
+                Process p = Ffmpeg.Open(Encoder.F("-i \"{0}\" -map 0:a:0 -ac 1 -ar {1} -f s16le pipe:1", path, Rate));
+                lock (gate)
+                {
+                    if (closing.IsCancellationRequested) { Ffmpeg.KillTree(p); return; }
+                    loudness = p;
+                }
+                var chunk = new byte[Rate / 4 * 2];
+                var shown = Stopwatch.StartNew();
+                long sample = 0;
+                int n;
+                while ((n = Pipe.ReadFull(p.StandardOutput.BaseStream, chunk, chunk.Length)) > 0)
+                {
+                    for (int i = 0; i + 1 < n; i += 2, sample++)
+                    {
+                        int column = (int)Math.Min(peaks.Length - 1, sample * peaks.Length / total);
+                        int v = (short)(chunk[i] | chunk[i + 1] << 8);
+                        float level = Math.Abs(v) / 32768f;
+                        if (level > peaks[column]) peaks[column] = level;
+                    }
+                    if (shown.ElapsedMilliseconds > 300) { shown.Restart(); Post(delegate { bar.Invalidate(); }); }
+                }
+                Post(delegate { bar.Invalidate(); });
+            }
+            catch (Exception) { }
+        }) { IsBackground = true }.Start();
+    }
+
+    void Post(Action action)
+    {
+        try { if (!IsDisposed) BeginInvoke(action); } catch (InvalidOperationException) { }
+    }
+
+    void CleanUp()
+    {
+        closing.Cancel();
+        StopPlaying();
+        tick.Dispose();
+        if (stills != null) stills.Close();
+        Process p;
+        lock (gate) p = loudness;
+        if (p != null) ThreadPool.QueueUserWorkItem(delegate { Ffmpeg.KillTree(p); });
+        if (picture.Image != null) picture.Image.Dispose();
     }
 }

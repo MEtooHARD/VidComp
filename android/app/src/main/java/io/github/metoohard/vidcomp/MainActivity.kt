@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +21,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.InputType
 import android.text.TextUtils
+import android.util.Size
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -28,6 +30,8 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -35,6 +39,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.media3.common.util.UnstableApi
+import java.io.File
 import kotlin.concurrent.thread
 
 @UnstableApi
@@ -43,9 +48,11 @@ class MainActivity : Activity() {
     private lateinit var list: LinearLayout   // what is being compressed, and results
     private lateinit var footer: LinearLayout
     private val rows = LinkedHashMap<Job, Row>()
+    private var preview: Preview? = null
+    private var trim: Trim? = null
 
     private val night get() = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-    private val accent = 0xFFD13F2A.toInt()
+    internal val accent = 0xFFD13F2A.toInt()
     private val surface get() = if (night) 0xFF232327.toInt() else 0xFFF3F3F6.toInt()
     private val ink get() = if (night) 0xFFECECEF.toInt() else 0xFF1B1B1F.toInt()
     private val faint get() = if (night) 0xFFA8A8B0.toInt() else 0xFF5C5C66.toInt()
@@ -66,14 +73,7 @@ class MainActivity : Activity() {
             setBackgroundColor(if (night) 0xFF121214.toInt() else Color.WHITE)
             clipToPadding = false
             addView(page)
-            setOnApplyWindowInsetsListener { v, insets ->
-                if (Build.VERSION.SDK_INT >= 30) {
-                    val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                    v.setPadding(i.left + dp(20), i.top + dp(20), i.right + dp(20), i.bottom + dp(20))
-                } else @Suppress("DEPRECATION") v.setPadding(insets.systemWindowInsetLeft + dp(20), insets.systemWindowInsetTop + dp(20),
-                    insets.systemWindowInsetRight + dp(20), insets.systemWindowInsetBottom + dp(20))
-                insets
-            }
+            keepClear(this, 20)
         })
         if (state == null) receive(intent)
     }
@@ -92,7 +92,21 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         Jobs.listener = null
+        preview?.leave()
+        trim?.leave()
         super.onStop()
+    }
+
+    override fun onConfigurationChanged(new: Configuration) {
+        super.onConfigurationChanged(new)
+        preview?.arrange()
+        trim?.arrange()
+    }
+
+    override fun onDestroy() {
+        preview?.close()
+        trim?.close()
+        super.onDestroy()
     }
 
     // ---------------------------------------------------------------- getting files
@@ -145,10 +159,19 @@ class MainActivity : Activity() {
         }
         header.addView(label(if (files.size == 1) files[0].name else "${files.size} files", 16f, ink, bold = true))
         header.addView(label(size(files.sumOf { it.size }) + if (files.size > 1) " in total. The size below is for each file." else "", 14f, faint), margins(bottom = 16))
+        files.singleOrNull()?.let { one ->
+            val cut = one.cut
+            if (cut != null) header.addView(label(cut.text, 14f, ink), margins(bottom = 8))
+            header.addView(button(if (cut == null) "Trim" else "Change trim", false) { openTrim(one) }, margins(bottom = 16))
+        }
         header.addView(label("Fit under", 14f, faint), margins(bottom = 6))
         for (p in Preset.load(this)) header.addView(button(if (p.name == "") "${plain(p.mb)} MB" else "${p.name} (${plain(p.mb)} MB)", true) { start(p.mb) }, margins(bottom = 8))
         header.addView(button("Custom size...", false) { customSize() }, margins(bottom = 8))
         header.addView(button("Back", false) { Jobs.pending = emptyList(); showTop() })
+    }
+
+    private fun openTrim(source: Source) {
+        if (trim == null && preview == null) trim = Trim(this, source) { showTop() }.also { it.show() }
     }
 
     private fun customSize() {
@@ -197,6 +220,15 @@ class MainActivity : Activity() {
             addView(button("Share", true) { share(listOf(job)) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
             addView(save, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
+        val picture = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        val look = FrameLayout(this@MainActivity).apply {
+            contentDescription = "Preview"
+            background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(0xFF3A3A40.toInt()) }
+            clipToOutline = true
+            addView(picture, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(badge(), FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER))
+            setOnClickListener { if (preview == null && job.file != null) preview = Preview(this@MainActivity, job).also { it.show() } }
+        }
         val remove = label("✕", 18f, faint).apply {
             contentDescription = "Remove"
             gravity = Gravity.CENTER
@@ -214,7 +246,22 @@ class MainActivity : Activity() {
             addView(status)
             addView(bar, margins(top = 8))
             addView(cancel, margins(top = 8))
+            addView(look, margins(top = 10))
             addView(result, margins(top = 10))
+        }
+        private var loaded = false
+
+        // The first frame that Android finds worth showing. Audio gets a low strip with only the play sign.
+        private fun load(file: File) {
+            loaded = true
+            val audio = job.mime.startsWith("audio/")
+            look.layoutParams = look.layoutParams.apply { height = dp(if (audio) 68 else 180) }
+            if (audio) return
+            job.picture?.let { return picture.setImageBitmap(it) }
+            thread {
+                val frame = try { ThumbnailUtils.createVideoThumbnail(file, Size(720, 720), null) } catch (e: Exception) { null }
+                runOnUiThread { job.picture = frame; picture.setImageBitmap(frame) }
+            }
         }
 
         fun update() {
@@ -223,15 +270,24 @@ class MainActivity : Activity() {
             bar.progress = job.percent
             show(bar, job.state == State.RUNNING)
             show(cancel, busy)
+            show(look, job.file != null)
             show(result, job.file != null)
             show(remove, !busy)
-            save.isEnabled = !job.saved
-            save.text = if (job.saved) "Saved" else "Save"
-            save.alpha = if (job.saved) 0.6f else 1f
+            showSaved(save, job)
+            if (!loaded) job.file?.let { load(it) }
         }
     }
 
-    private fun show(v: View, yes: Boolean) { v.visibility = if (yes) View.VISIBLE else View.GONE }
+    internal fun closed(p: Preview) { if (preview === p) preview = null }
+    internal fun closed(t: Trim) { if (trim === t) trim = null }
+
+    internal fun showSaved(button: Button, job: Job) {
+        button.isEnabled = !job.saved
+        button.text = if (job.saved) "Saved" else "Save"
+        button.alpha = if (job.saved) 0.6f else 1f
+    }
+
+    internal fun show(v: View, yes: Boolean) { v.visibility = if (yes) View.VISIBLE else View.GONE }
 
     private fun showJobs() {
         val jobs = Jobs.all
@@ -246,6 +302,7 @@ class MainActivity : Activity() {
             for (job in jobs) list.addView(Row(job).also { rows[job] = it }.view, margins(bottom = 12))
         }
         rows.values.forEach { it.update() }
+        preview?.refresh()
         list.findViewWithTag<View>("all")?.let { show(it, jobs.count { j -> j.file != null } > 1) }   // not there before the first file
     }
 
@@ -266,7 +323,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Delete") { _, _ -> now() }.setNegativeButton("Keep", null).show()
     }
 
-    private fun share(jobs: List<Job>) {
+    internal fun share(jobs: List<Job>) {
         val uris = ArrayList(jobs.map { FileProvider.getUriForFile(this, "$packageName.files", it.file!!) })
         val send = if (uris.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
             else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
@@ -277,7 +334,7 @@ class MainActivity : Activity() {
     }
 
     /** Copies the result to the gallery or music folder. */
-    private fun save(job: Job) {
+    internal fun save(job: Job) {
         val file = job.file ?: return
         job.saved = true   // at once, so a second tap does not save it twice
         showJobs()
@@ -356,10 +413,22 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- building blocks
 
-    private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
-    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
-    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-    private fun margins(top: Int = 0, bottom: Int = 0) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(top); bottomMargin = dp(bottom) }
+    /** Keeps content away from the status bar, camera hole and gesture bar, plus a margin. */
+    internal fun keepClear(v: View, margin: Int) = v.setOnApplyWindowInsetsListener { _, insets ->
+        val m = dp(margin)
+        if (Build.VERSION.SDK_INT >= 30) {
+            val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            v.setPadding(i.left + m, i.top + m, i.right + m, i.bottom + m)
+        } else @Suppress("DEPRECATION") v.setPadding(insets.systemWindowInsetLeft + m, insets.systemWindowInsetTop + m,
+            insets.systemWindowInsetRight + m, insets.systemWindowInsetBottom + m)
+        insets
+    }
+
+    internal fun badge() = ImageView(this).apply { setImageResource(R.drawable.play) }
+    internal fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
+    internal fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    internal fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    internal fun margins(top: Int = 0, bottom: Int = 0) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(top); bottomMargin = dp(bottom) }
     private fun padded(v: View) = LinearLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(v, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
 
     private fun numberField(value: String) = EditText(this).apply {
@@ -367,14 +436,14 @@ class MainActivity : Activity() {
         setText(value)
     }
 
-    private fun label(value: String, sp: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+    internal fun label(value: String, sp: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
         text = value
         textSize = sp
         setTextColor(color)
         if (bold) typeface = Typeface.DEFAULT_BOLD
     }
 
-    private fun button(value: String, primary: Boolean, click: () -> Unit) = Button(this).apply {
+    internal fun button(value: String, primary: Boolean, click: () -> Unit) = Button(this).apply {
         text = value
         textSize = 16f
         isAllCaps = false

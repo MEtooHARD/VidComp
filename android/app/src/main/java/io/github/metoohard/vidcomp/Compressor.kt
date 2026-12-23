@@ -47,7 +47,8 @@ class Cancelled : Exception()
 class Compressor(private val context: Context, private val job: Job) {
     private val main = Handler(Looper.getMainLooper())
     private val uri = job.uri!!
-    private val target = (job.targetMb * 1_000_000).toLong()   // the smaller definition of MB, so it fits whichever one a site uses
+    private val limit = (job.targetMb * 1_000_000).toLong()   // the smaller definition of MB, so it fits whichever one a site uses
+    private var target = limit                                 // what to aim for, which a trim can lower
 
     // The best result so far: the largest that fits, or else the smallest. Kept even when over the limit.
     private var best: File? = null
@@ -55,14 +56,22 @@ class Compressor(private val context: Context, private val job: Job) {
 
     fun run() {
         job.folder.mkdirs()
-        if (job.size in 1..target) return keepAsIs()
-        val media = probe()
+        if (job.size in 1..limit && job.cut == null) return keepAsIs()
+        var media = probe()
+        job.cut?.let { cut ->
+            val seconds = min(cut.seconds, media.seconds - cut.fromUs / 1e6)
+            if (seconds <= 0) throw Exception("The trimmed part is past the end of the file")
+            // A short part can have far more room than it needs. Allow some more than the same part of the original had
+            // (H.264 needs more for the same look than newer formats), but no more: it would only be a bigger file.
+            if (job.size > 0) target = min(target, (job.size * seconds / media.seconds * (if (media.hasVideo) 1.5 else 1.05)).toLong())
+            media = media.copy(seconds = seconds)
+        }
         if (media.hasVideo) video(media) else sound(media)
         var file = best ?: throw Exception("Could not compress this file")
         val tidy = File(job.folder, "tidy")
         if (Mp4.indexFirst(file, tidy)) { file.delete(); file = tidy } else tidy.delete()
         val bytes = file.length()
-        val over = bytes > target
+        val over = bytes > limit
         job.mime = if (media.hasVideo) "video/mp4" else "audio/mp4"
         val name = "${stem()} (${plain(if (over) bytes / 1e6 else job.targetMb)}MB)" + if (media.hasVideo) ".mp4" else ".m4a"
         finish(file, name, "${size(job.size)} → ${size(bytes)}, " + (if (over) "over the ${plain(job.targetMb)} MB limit, " else "") + detail)
@@ -207,7 +216,9 @@ class Compressor(private val context: Context, private val job: Job) {
             if (sound.channels < m.channels) audioEffects += ChannelMixingAudioProcessor().apply { putChannelMixingMatrix(downmix(m.channels, sound.channels)) }
             if (sound.rate != m.sampleRate) audioEffects += SonicAudioProcessor().apply { setOutputSampleRateHz(sound.rate) }
         }
-        val item = EditedMediaItem.Builder(MediaItem.fromUri(uri))
+        val source = MediaItem.Builder().setUri(uri)
+        job.cut?.let { source.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setStartPositionUs(it.fromUs).setEndPositionUs(it.toUs).build()) }
+        val item = EditedMediaItem.Builder(source.build())
             .setRemoveVideo(plan == null).setRemoveAudio(sound == null)
             .setEffects(Effects(audioEffects, videoEffects)).build()
         val sequence = when {
