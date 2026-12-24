@@ -35,8 +35,11 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.core.content.FileProvider
 import androidx.media3.common.util.UnstableApi
 import java.io.File
@@ -44,12 +47,15 @@ import kotlin.concurrent.thread
 
 @UnstableApi
 class MainActivity : Activity() {
+    private lateinit var scroller: ScrollView
+    private lateinit var place: TextView      // which page this is, after the name
     private lateinit var header: LinearLayout    // choosing files or a size
     private lateinit var list: LinearLayout   // what is being compressed, and results
     private lateinit var footer: LinearLayout
     private val rows = LinkedHashMap<Job, Row>()
     private var preview: Preview? = null
     private var trim: Trim? = null
+    private var back: OnBackInvokedCallback? = null   // set while the back gesture is handled here
 
     private val night get() = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     internal val accent = 0xFFD13F2A.toInt()
@@ -63,18 +69,25 @@ class MainActivity : Activity() {
         header = column()
         list = column()
         footer = column()
+        place = label("", 30f, faint)
         val page = column().apply {
-            addView(label("VidComp", 30f, ink, bold = true), margins(bottom = 16))
+            addView(LinearLayout(this@MainActivity).apply {
+                addView(label("VidComp", 30f, ink, bold = true))
+                addView(place)
+                setOnClickListener { if (Jobs.onTask) leaveTask() }
+            }, margins(bottom = 16))
             addView(header)
             addView(list)
             addView(footer)
         }
-        setContentView(ScrollView(this).apply {
+        scroller = ScrollView(this).apply {
             setBackgroundColor(if (night) 0xFF121214.toInt() else Color.WHITE)
             clipToPadding = false
             addView(page)
             keepClear(this, 20)
-        })
+        }
+        setContentView(scroller)
+        if (!readable(Jobs.pending)) Jobs.pending = emptyList()   // the window was closed for good in the meantime
         if (state == null) receive(intent)
     }
 
@@ -125,13 +138,15 @@ class MainActivity : Activity() {
         val sources = uris.filter { it.scheme == "content" }.mapNotNull { uri ->
             try {
                 contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
-                    if (it.moveToFirst()) Source(uri, it.getString(0) ?: "file", it.getLong(1)) else null
+                    if (it.moveToFirst()) Source(uri, it.getString(0) ?: "file", it.getLong(1), contentResolver.getType(uri).orEmpty().startsWith("audio/")) else null
                 }
             } catch (e: Exception) { null }
         }
         if (sources.isEmpty()) return toast("Could not open that file")
         Jobs.pending = sources
-        showTop()
+        Jobs.extract = false
+        Jobs.format = Format.AUTO
+        openTask()
     }
 
     private fun choose() = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
@@ -144,30 +159,127 @@ class MainActivity : Activity() {
         take(if (many != null) List(many.itemCount) { many.getItemAt(it).uri } else listOfNotNull(data.data))
     }
 
-    // ---------------------------------------------------------------- choosing a size
+    // ---------------------------------------------------------------- choosing what to do
+
+    private fun openTask() {
+        Jobs.onTask = true
+        showTop()
+        scroller.scrollTo(0, 0)
+    }
+
+    /** To the main page, where the task waits until it is continued or removed. */
+    private fun leaveTask() {
+        Jobs.onTask = false
+        showTop()
+        showJobs()
+        scroller.scrollTo(0, 0)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {   // before Android 13
+        @Suppress("DEPRECATION")
+        if (handlesBack()) goBack() else super.onBackPressed()
+    }
+
+    // Android lets the app read a shared file only until this window is closed. So with files still to be started, it goes to the background instead.
+    private fun handlesBack() = Jobs.pending.isNotEmpty() || Jobs.all.any { it.state == State.STOPPED && it.uri != null }
+    private fun goBack() { if (Jobs.onTask) leaveTask() else moveTaskToBack(true) }
+
+    private fun catchBack() {
+        val on = handlesBack()
+        if (Build.VERSION.SDK_INT < 33 || on == (back != null)) return
+        if (on) back = OnBackInvokedCallback { goBack() }.also { onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, it) }
+        else { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back!!); back = null }
+    }
+
+    private fun deleteDraft() {
+        Jobs.replaces?.let { Jobs.remove(it) }
+        Jobs.pending = emptyList()
+        showTop()
+        showJobs()
+    }
+
+    /** The task that was left before it was started. */
+    private fun draft(files: List<Source>) = column().apply {
+        background = GradientDrawable().apply { cornerRadius = dp(20).toFloat(); setColor(surface) }
+        setPadding(dp(16), dp(6), dp(16), dp(14))
+        addView(LinearLayout(this@MainActivity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label(if (files.size == 1) files[0].name else "${files.size} files", 16f, ink, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(label("✕", 18f, faint).apply {
+                contentDescription = "Remove"
+                gravity = Gravity.CENTER
+                setOnClickListener {
+                    AlertDialog.Builder(this@MainActivity).setMessage("This task is not started. Delete it?")
+                        .setPositiveButton("Delete") { _, _ -> deleteDraft() }.setNegativeButton("Keep", null).show()
+                }
+            }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = -dp(12) })
+        })
+        val audio = if (Jobs.extract) "Audio" + (if (Jobs.format == Format.AUTO) " only" else " as ${Jobs.format.title}") else null
+        addView(label(listOfNotNull("Not started", audio, files.singleOrNull()?.cut?.text).joinToString("\n"), 14f, faint))
+        addView(button("Continue", true) { openTask() }, margins(top = 10))
+    }
 
     private fun showTop() {
         header.removeAllViews()
         footer.removeAllViews()
         val files = Jobs.pending
-        list.visibility = if (files.isEmpty()) View.VISIBLE else View.GONE
-        if (files.isEmpty()) {
+        if (files.isEmpty()) Jobs.onTask = false
+        catchBack()
+        place.text = if (Jobs.onTask) " › Task" else ""
+        show(list, !Jobs.onTask)
+        if (!Jobs.onTask) {
             header.addView(button("Choose videos or audio", true) { choose() }, margins(bottom = 8))
             header.addView(label("Or tap Share on a video in your gallery and pick VidComp.", 14f, faint), margins(bottom = 20))
+            if (files.isNotEmpty()) header.addView(draft(files), margins(bottom = 12))
             footer.addView(button("Edit presets", false) { editPresets() }, margins(top = 4))
             return
         }
         header.addView(label(if (files.size == 1) files[0].name else "${files.size} files", 16f, ink, bold = true))
-        header.addView(label(size(files.sumOf { it.size }) + if (files.size > 1) " in total. The size below is for each file." else "", 14f, faint), margins(bottom = 16))
+        header.addView(label((if (files.size == 1) files[0].type + ", " else "") + size(files.sumOf { it.size }) + if (files.size > 1) " in total. The size below is for each file." else "", 14f, faint), margins(bottom = 16))
         files.singleOrNull()?.let { one ->
             val cut = one.cut
             if (cut != null) header.addView(label(cut.text, 14f, ink), margins(bottom = 8))
             header.addView(button(if (cut == null) "Trim" else "Change trim", false) { openTrim(one) }, margins(bottom = 16))
         }
-        header.addView(label("Fit under", 14f, faint), margins(bottom = 6))
+        addSound(files)
+        header.addView(label("Target size", 14f, faint), margins(bottom = 6))
+        // Only when there is something else to do. An audio file already is only sound, so "Automatic" does nothing to it.
+        if (files.any { it.cut != null || (Jobs.extract && (Jobs.format != Format.AUTO || !it.audio)) })
+            header.addView(button("As is, no limit", true) { start(0.0) }, margins(bottom = 8))
         for (p in Preset.load(this)) header.addView(button(if (p.name == "") "${plain(p.mb)} MB" else "${p.name} (${plain(p.mb)} MB)", true) { start(p.mb) }, margins(bottom = 8))
         header.addView(button("Custom size...", false) { customSize() }, margins(bottom = 8))
-        header.addView(button("Back", false) { Jobs.pending = emptyList(); showTop() })
+        header.addView(button("Back", false) { leaveTask() })
+    }
+
+    /** The switch for keeping only the sound, and what to save it as. */
+    private fun addSound(files: List<Source>) {
+        val audio = files.count { it.audio }
+        header.addView(Switch(this).apply {
+            text = if (audio == 0) "Extract audio" else if (audio == files.size) "Convert audio" else "Extract or convert audio"
+            textSize = 16f
+            setTextColor(ink)
+            minHeight = dp(48)
+            thumbTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(accent, 0xFFF1F1F1.toInt()))
+            trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(0x66D13F2A, 0x66808080))
+            isChecked = Jobs.extract
+            setOnCheckedChangeListener { _, on -> Jobs.extract = on; if (!on) Jobs.format = Format.AUTO; showTop() }
+        }, margins(bottom = if (Jobs.extract) 4 else 16))
+        if (!Jobs.extract) return
+        header.addView(LinearLayout(this).apply {
+            for (f in Format.choices) addView(button(f.title, f == Jobs.format) { Jobs.format = f; showTop() }.apply {
+                textSize = 14f
+                maxLines = 1
+                setPadding(0, 0, 0, 0)
+                isSelected = f == Jobs.format
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, if (f == Format.AUTO) 1.5f else 1f).apply { if (f != Format.choices.last()) marginEnd = dp(6) })
+        })
+        header.addView(label(when {
+            Jobs.format == Format.WAV -> "WAV cannot be made smaller, so it can end up over the size."
+            Jobs.format != Format.AUTO -> "Only converted when it has to be."
+            audio == files.size -> "Choose a type."
+            else -> "The original sound if it fits, or else M4A."
+        }, 14f, faint), margins(top = 6, bottom = 16))
     }
 
     private fun openTrim(source: Source) {
@@ -194,19 +306,30 @@ class MainActivity : Activity() {
 
     private fun megabytes(field: EditText) = field.text.toString().replace(',', '.').toDoubleOrNull()?.takeIf { it in 0.01..100000.0 }
 
+    private fun readable(files: List<Source>) = files.all {
+        try { contentResolver.openFileDescriptor(it.uri, "r")!!.close(); true } catch (e: Exception) { false }
+    }
+
     private fun start(mb: Double) {
         val files = Jobs.pending
         if (files.isEmpty()) return
+        if (!readable(files)) {
+            Jobs.pending = emptyList()
+            leaveTask()
+            return toast("VidComp may no longer read this file. Please choose or share it again.")
+        }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
-        Jobs.pending = emptyList()
         Jobs.add(files, mb)
+        Jobs.pending = emptyList()
+        Jobs.onTask = false
         // Passing the files along lets the service keep reading them after this window is closed.
         val clip = ClipData.newRawUri("", files[0].uri)
         files.drop(1).forEach { clip.addItem(ClipData.Item(it.uri)) }
         startForegroundService(Intent(this, CompressService::class.java).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).apply { clipData = clip })
         showTop()
         showJobs()
+        scroller.scrollTo(0, 0)
     }
 
     // ---------------------------------------------------------------- progress and results
@@ -216,10 +339,12 @@ class MainActivity : Activity() {
         val bar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply { progressTintList = ColorStateList.valueOf(accent) }
         val cancel = button("Cancel", false) { cancel(job) }
         val save = button("Save", false) { save(job) }
+        val again = button("Change and start again", false) { again(job) }
         val result = LinearLayout(this@MainActivity).apply {
             addView(button("Share", true) { share(listOf(job)) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
             addView(save, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
+        val reuse = button("Use in a new task", false) { reuse(job) }
         val picture = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
         val look = FrameLayout(this@MainActivity).apply {
             contentDescription = "Preview"
@@ -246,8 +371,10 @@ class MainActivity : Activity() {
             addView(status)
             addView(bar, margins(top = 8))
             addView(cancel, margins(top = 8))
+            addView(again, margins(top = 8))
             addView(look, margins(top = 10))
             addView(result, margins(top = 10))
+            addView(reuse, margins(top = 8))
         }
         private var loaded = false
 
@@ -270,8 +397,10 @@ class MainActivity : Activity() {
             bar.progress = job.percent
             show(bar, job.state == State.RUNNING)
             show(cancel, busy)
+            show(again, job.state == State.STOPPED && job.uri != null)
             show(look, job.file != null)
             show(result, job.file != null)
+            show(reuse, job.file != null)
             show(remove, !busy)
             showSaved(save, job)
             if (!loaded) job.file?.let { load(it) }
@@ -290,7 +419,7 @@ class MainActivity : Activity() {
     internal fun show(v: View, yes: Boolean) { v.visibility = if (yes) View.VISIBLE else View.GONE }
 
     private fun showJobs() {
-        val jobs = Jobs.all
+        val jobs = Jobs.all.filter { it !== Jobs.replaces }
         if (rows.keys.toList() != jobs) {
             list.removeAllViews()
             rows.clear()
@@ -302,6 +431,7 @@ class MainActivity : Activity() {
             for (job in jobs) list.addView(Row(job).also { rows[job] = it }.view, margins(bottom = 12))
         }
         rows.values.forEach { it.update() }
+        catchBack()
         preview?.refresh()
         list.findViewWithTag<View>("all")?.let { show(it, jobs.count { j -> j.file != null } > 1) }   // not there before the first file
     }
@@ -312,19 +442,40 @@ class MainActivity : Activity() {
             job.text = "Cancelled"
             return showJobs()
         }
-        AlertDialog.Builder(this).setMessage("Stop compressing ${job.name}?")
+        AlertDialog.Builder(this).setMessage("Stop working on ${job.name}?")
             .setPositiveButton("Stop") { _, _ -> job.cancelled = true }.setNegativeButton("Keep going", null).show()
+    }
+
+    private fun uri(job: Job) = FileProvider.getUriForFile(this, "$packageName.files", job.file!!)
+
+    /** Starts from a result, saved or not. For example, to compress sound after listening to it. */
+    internal fun reuse(job: Job) {
+        val file = job.file ?: return
+        Jobs.pending = listOf(Source(uri(job), file.name, file.length(), job.mime.startsWith("audio/")))
+        Jobs.extract = false
+        Jobs.format = Format.AUTO
+        openTask()
+    }
+
+    /** Back to the choices for a file that was cancelled or failed, as they were. */
+    private fun again(job: Job) {
+        Jobs.pending = listOf(Source(job.uri!!, job.name, job.size, job.audio).apply { cut = job.cut })
+        Jobs.replaces = job
+        Jobs.extract = job.extract
+        Jobs.format = job.format
+        openTask()
     }
 
     private fun remove(job: Job) {
         fun now() { Jobs.remove(job); showJobs() }
+        if (job.file != null && Jobs.uses(uri(job))) return toast("Another task still needs this file")
         if (job.file == null || job.saved) return now()
         AlertDialog.Builder(this).setMessage("This result is not saved. Delete it?")
             .setPositiveButton("Delete") { _, _ -> now() }.setNegativeButton("Keep", null).show()
     }
 
     internal fun share(jobs: List<Job>) {
-        val uris = ArrayList(jobs.map { FileProvider.getUriForFile(this, "$packageName.files", it.file!!) })
+        val uris = ArrayList(jobs.map { uri(it) })
         val send = if (uris.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
             else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
         send.type = jobs.map { it.mime }.distinct().singleOrNull() ?: "*/*"

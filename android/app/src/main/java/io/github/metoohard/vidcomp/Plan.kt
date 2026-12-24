@@ -8,14 +8,17 @@ import kotlin.math.pow
 data class Media(
     val seconds: Double, val width: Int, val height: Int, val fps: Double,
     val hasVideo: Boolean, val hasAudio: Boolean, val channels: Int, val sampleRate: Int, val hdr: Boolean,
+    val soundMime: String?, val soundKbps: Double,   // 0 when the file does not say
 ) {
     val shortSide get() = min(width, height)
 }
 
-class Sound(val kbps: Double, val channels: Int, val rate: Int) {
+class Sound(val kbps: Double, val channels: Int, val rate: Int, val opus: Boolean = false) {
     companion object {
         // The least Android's AAC encoder does. Its Opus encoder stops at 5 kbps and needs as much again for packing, so it is no smaller.
         const val LOWEST = 8.0
+        const val LOWEST_OPUS = 6.0
+        fun opus(kbps: Double, m: Media) = Sound(kbps, if (kbps < 32) 1 else min(m.channels, 2), 48000, true)
         private val ladder = doubleArrayOf(128.0, 96.0, 64.0, 48.0, 32.0, 24.0, 16.0, LOWEST)
         fun below(kbps: Double) = ladder.first { it < kbps }
 

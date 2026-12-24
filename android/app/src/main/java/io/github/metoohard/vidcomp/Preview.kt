@@ -77,7 +77,8 @@ internal class Preview(private val app: MainActivity, private val job: Job) {
             addView(app.button("Share", true) { pause(); app.share(listOf(job)) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = app.dp(8) })
             addView(save, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
-        upright += listOf(title, details, buttons)
+        val reuse = app.button("Use in a new task", false) { close(); app.reuse(job) }
+        upright += listOf(title, details, buttons, reuse)
         val page = app.column().apply {
             setBackgroundColor(Color.BLACK)
             keepScreenOn = true
@@ -86,6 +87,7 @@ internal class Preview(private val app: MainActivity, private val job: Job) {
             addView(details)
             addView(seek)
             addView(buttons, app.margins(top = 4))
+            addView(reuse, app.margins(top = 8))
         }
         app.keepClear(page, 16)
 

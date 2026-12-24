@@ -16,7 +16,7 @@ android {
         applicationId = "io.github.metoohard.vidcomp"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
+        versionCode = 7
         versionName = "1.2"
     }
     signingConfigs {

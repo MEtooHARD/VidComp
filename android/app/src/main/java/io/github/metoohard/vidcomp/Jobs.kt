@@ -10,8 +10,11 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 
-class Source(val uri: Uri, val name: String, val size: Long) {
+class Source(val uri: Uri, val name: String, val size: Long, val audio: Boolean) {
     var cut: Cut? = null
+
+    /** "MP4 video". Long names often hide their ending. */
+    val type get() = (name.substringAfterLast('.', "").takeIf { it.length in 2..5 }?.let { it.uppercase(Locale.ROOT) + " " } ?: "") + if (audio) "audio" else "video"
 }
 
 /**
@@ -25,8 +28,12 @@ class Cut(val start: Double, val end: Double, val kept: Double, val fromUs: Long
 
 enum class State { WAITING, RUNNING, DONE, STOPPED }
 
-/** One file to compress, and afterwards its result. Each has its own folder inside the app. */
-class Job(val name: String, val size: Long, val uri: Uri?, val targetMb: Double, val folder: File, val cut: Cut? = null) {
+/**
+ * One file to work on, and afterwards its result. Each has its own folder inside the app.
+ * [targetMb] 0 leaves the size as it is. With [extract] only the sound is kept, saved as [format].
+ */
+class Job(val name: String, val size: Long, val uri: Uri?, val targetMb: Double, val folder: File, val cut: Cut? = null,
+          val audio: Boolean = false, val extract: Boolean = false, val format: Format = Format.AUTO) {
     @Volatile var state = State.WAITING
     @Volatile var text = "Waiting"
     @Volatile var percent = 0
@@ -66,7 +73,12 @@ object Jobs {
     private val main = Handler(Looper.getMainLooper())
     private val jobs = ArrayList<Job>()
     private var root: File? = null
-    var pending: List<Source> = emptyList()   // received, but no size chosen yet
+    var pending: List<Source> = emptyList()   // the task being set up: received, but not started yet
+        set(value) { field = value; replaces = null }
+    var replaces: Job? = null                 // the stopped file this task came from. The task stands in for it, or gives it back if another task takes over
+    var onTask = false                        // its page is open. Otherwise it waits on the main page
+    var extract = false                       // and what to do with their sound
+    var format = Format.AUTO
     var listener: (() -> Unit)? = null
 
     @get:Synchronized val all: List<Job> get() = jobs.toList()
@@ -82,16 +94,19 @@ object Jobs {
         }
     }
 
-    /** Newest on top. Files that were stopped or failed make room. */
+    /** Newest on top. */
     @Synchronized fun add(sources: List<Source>, mb: Double) {
-        jobs.filter { it.state == State.STOPPED }.forEach { remove(it) }
-        jobs.addAll(0, sources.map { Job(it.name, it.size, it.uri, mb, File(root, UUID.randomUUID().toString()), it.cut) })
+        replaces?.let { remove(it) }
+        jobs.addAll(0, sources.map { Job(it.name, it.size, it.uri, mb, File(root, UUID.randomUUID().toString()), it.cut, it.audio, extract, format) })
     }
 
     @Synchronized fun remove(job: Job) {
         jobs.remove(job)
         job.folder.deleteRecursively()
     }
+
+    /** Whether a task that is not finished still reads this result. */
+    @Synchronized fun uses(uri: Uri) = pending.any { it.uri == uri } || jobs.any { it.uri == uri && (it.state == State.WAITING || it.state == State.RUNNING) }
 
     @Synchronized fun next(): Job? = jobs.firstOrNull { it.state == State.WAITING }?.also { it.state = State.RUNNING }
 

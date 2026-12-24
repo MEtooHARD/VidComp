@@ -82,10 +82,10 @@ class CompressService : Service() {
     private fun open() = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
 
     private fun progress(title: String, percent: Int) = Notification.Builder(this, "progress").setSmallIcon(R.drawable.notification)
-        .setContentTitle(title).setContentText("Compressing").setProgress(100, percent, percent == 0).setOngoing(true).setContentIntent(open()).build()
+        .setContentTitle(title).setContentText("Working").setProgress(100, percent, percent == 0).setOngoing(true).setContentIntent(open()).build()
 
     private fun finished() = Notification.Builder(this, "done").setSmallIcon(R.drawable.notification)
-        .setContentTitle("Finished compressing").setContentText("Tap to share or save").setAutoCancel(true).setContentIntent(open()).build()
+        .setContentTitle("Finished").setContentText("Tap to share or save").setAutoCancel(true).setContentIntent(open()).build()
 
     // Android allows six hours of this a day.
     override fun onTimeout(startId: Int, fgsType: Int) {
